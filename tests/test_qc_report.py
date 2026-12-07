@@ -99,7 +99,7 @@ def test_report_good_fit(tmp_path):
     text = (tmp_path / "qc.html").read_text(encoding="utf-8")
     assert "No problems detected" in text
     assert "&lt;Model &amp; co&gt;.zip" in text
-    assert text.count("data:image/png;base64,") == 3
+    assert text.count("data:image/png;base64,") == 4  # overview, slices, wall thickness, parts
 
 
 def test_report_flags_problems(tmp_path):

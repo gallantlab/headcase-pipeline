@@ -115,6 +115,22 @@ class SignedDistance:
         return sign * dist[:, 0]
 
 
+def split_bodies(tris):
+    """Split triangles (n, 3, 3) into connected bodies (triangles sharing vertices)."""
+    from scipy.sparse import coo_matrix
+    from scipy.sparse.csgraph import connected_components
+
+    _, index = np.unique(tris.reshape(-1, 3).round(4), axis=0, return_inverse=True)
+    index = index.reshape(-1, 3)
+    n = index.max() + 1
+    rows = np.concatenate([index[:, 0], index[:, 1]])
+    cols = np.concatenate([index[:, 1], index[:, 2]])
+    graph = coo_matrix((np.ones(len(rows)), (rows, cols)), shape=(n, n))
+    _, labels = connected_components(graph, directed=False)
+    tri_labels = labels[index[:, 0]]
+    return [tris[tri_labels == label] for label in np.unique(tri_labels)]
+
+
 def _hex_to_rgb(color):
     return np.array([int(color[i : i + 2], 16) for i in (1, 3, 5)]) / 255.0
 
@@ -123,9 +139,12 @@ def render_view(points, normals, rgb, view, center, half_size, pixels=340):
     """Orthographic shaded rendering of surface samples.
 
     Returns an image (pixels, pixels, 3) and a depth buffer (larger is closer to the
-    viewer, -inf where nothing was drawn).
+    viewer, -inf where nothing was drawn). `view` is the name of one of the VIEWS
+    or a tuple (image right, image up, towards the viewer).
     """
-    right, up, near = [np.array(v, dtype=float) for v in VIEWS[view]]
+    if isinstance(view, str):
+        view = VIEWS[view]
+    right, up, near = [np.array(v, dtype=float) for v in view]
     rel = points - center
     ix = np.floor((rel @ right + half_size) / (2 * half_size) * pixels).astype(int)
     iy = np.floor((half_size - rel @ up) / (2 * half_size) * pixels).astype(int)
@@ -195,8 +214,14 @@ def analyze_fit(head_points, case_tris, customization_tris, rng):
             (head_points >= corners.min(0)) & (head_points <= corners.max(0)), axis=1
         )
         if inside_box.any():
-            distance = SignedDistance(customization_tris, rng, n_samples=200000)
-            removed[inside_box] = distance(head_points[inside_box]) < 0
+            # The customizations are several closed bodies that overlap. The sign of
+            # the distance to the closest surface is only valid for one closed body,
+            # so each body is tested on its own.
+            inside = np.zeros(inside_box.sum(), dtype=bool)
+            for body in split_bodies(customization_tris):
+                distance = SignedDistance(body, rng, n_samples=100000)
+                inside |= distance(head_points[inside_box]) < 0
+            removed[inside_box] = inside
     covered = (signed < 0) & ~removed
     wall = np.where(covered, -signed, np.nan)
     # In the back half of the headcase the only opening is at the bottom (neck).
@@ -292,6 +317,74 @@ def figure_wall(head, wall, poke, center, half_size):
         frameon=False,
         labelcolor="#666666",
     )
+    return fig
+
+
+# Blender rotates the parts before saving them, so that they lie flat on the print bed
+# (see blender_code.py). For each part: the directions, in the coordinates of the saved
+# file, that point to the top of the head and to the face.
+PART_ORIENTATIONS = dict(
+    front=((0, 0, -1), (0, 1, 0)),
+    back=((0, 0, -1), (0, 1, 0)),
+    front_bottom=((0, 0, -1), (0, 1, 0)),
+    back_bottom=((0, 0, -1), (0, 1, 0)),
+    front_top=((0, 1, 0), (0, 0, 1)),
+    back_top=((0, -1, 0), (0, 0, -1)),
+)
+
+
+def figure_parts(parts_tris, rng):
+    """The generated parts as they will be printed, each seen from its two sides.
+
+    Every part is shown along its thinnest dimension: once looking at the flat face
+    where it was cut from the other parts (the carved side, where the head sits), and
+    once from the opposite side (the outside, which touches the head coil).
+    """
+    import matplotlib.pyplot as plt
+
+    images = []
+    for name, tris in parts_tris.items():
+        points, normals = sample_surface(tris, 2500000, rng)
+        low, high = points.min(0), points.max(0)
+        center, extent = (low + high) / 2, high - low
+        thin = int(np.argmin(extent))
+        others = [axis for axis in range(3) if axis != thin]
+        up_axis = max(others, key=lambda axis: extent[axis])
+        # the cut face is flat: it has many more samples at one end of the thin axis
+        at_low = np.mean(points[:, thin] < low[thin] + 0.5)
+        at_high = np.mean(points[:, thin] > high[thin] - 0.5)
+        near = np.zeros(3)
+        near[thin] = -1.0 if at_low > at_high else 1.0
+        up = np.zeros(3)
+        up[up_axis] = 1.0
+        # show the part with the top of the head up (or the face up, when looking
+        # along the vertical axis of the head)
+        head_up, head_front = PART_ORIENTATIONS.get(
+            os.path.splitext(name)[0], (None, None)
+        )
+        for direction in (head_up, head_front):
+            if direction is not None and direction[thin] == 0:
+                up = np.array(direction, dtype=float)
+                break
+        rgb = np.tile(_hex_to_rgb(BLUE), (len(points), 1))
+        for label, direction in (("carved side", near), ("outside", -near)):
+            view = (np.cross(up, direction), up, direction)
+            image, _ = render_view(
+                points, normals, rgb, view, center, 0.53 * extent.max(), pixels=300
+            )
+            images.append(("{}: {}".format(name, label), image))
+
+    ncols = 4 if len(images) > 4 else 2
+    nrows = int(np.ceil(len(images) / ncols))
+    fig, axes = plt.subplots(
+        nrows, ncols, figsize=(10.5, 10.5 / ncols * nrows + 0.3), squeeze=False
+    )
+    for ax in axes.ravel():
+        ax.axis("off")
+    for ax, (title, image) in zip(axes.ravel(), images):
+        ax.imshow(np.clip(image, 0, 1), interpolation="bilinear")
+        ax.set_title(title, fontsize=11 if ncols == 2 else 9, color=INK)
+    fig.subplots_adjust(left=0.01, right=0.99, top=0.95, bottom=0.01, wspace=0.03)
     return fig
 
 
@@ -495,6 +588,7 @@ def write_qc_report(
 
     # --- generated parts
     part_rows = []
+    parts_tris = {}
     for name, path in sorted((parts or {}).items()):
         try:
             tris = read_stl(path)
@@ -505,6 +599,7 @@ def write_qc_report(
             warnings.append("The part {} is empty.".format(name))
             part_rows.append((name, 0, "-"))
         else:
+            parts_tris[name] = tris
             size = np.ptp(tris.reshape(-1, 3), axis=0)
             part_rows.append((name, len(tris), "{:.0f} × {:.0f} × {:.0f}".format(*size)))
 
@@ -534,6 +629,18 @@ def write_qc_report(
             "(face, neck, ears), not at the back or at the top of the head.",
         ),
     ]
+
+    if parts_tris:
+        figures.append(
+            (
+                "Parts to print",
+                figure_parts(parts_tris, rng),
+                "The generated parts, shown with the top of the head up (for the top "
+                "parts of a four-part headcase: with the face up). The carved "
+                "side shows the imprint of the head and the removed customizations; "
+                "the outside is the surface that touches the head coil.",
+            )
+        )
 
     # --- html
     def esc(value):
