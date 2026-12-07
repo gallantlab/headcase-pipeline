@@ -106,15 +106,22 @@ def test_report_flags_problems(tmp_path):
     # head shifted 30 mm towards the back: it sticks out of the headcase
     write_stl(tmp_path / "shifted.stl", fake_head(shift_z=-30))
     write_stl(tmp_path / "empty.stl", np.zeros((0, 3, 3)))
+    # a part with triangles but no surface (all degenerate)
+    write_stl(tmp_path / "flat.stl", np.ones((2, 3, 3)))
     alignment = dict(final_score=9.0, suspect=True, suspect_threshold=6.0)
     summary = qc_report.write_qc_report(
         str(tmp_path / "qc.html"), str(tmp_path / "shifted.stl"), CASE, None,
-        parts={"empty.stl": str(tmp_path / "empty.stl")}, alignment=alignment,
+        parts={
+            "empty.stl": str(tmp_path / "empty.stl"),
+            "flat.stl": str(tmp_path / "flat.stl"),
+        },
+        alignment=alignment,
     )
     warnings = " ".join(summary["warnings"])
     assert "sticks out" in warnings
     assert "alignment score" in warnings
     assert "empty.stl is empty" in warnings
+    assert "flat.stl is empty" in warnings
     assert "Check before printing" in (tmp_path / "qc.html").read_text(encoding="utf-8")
 
 

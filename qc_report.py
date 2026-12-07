@@ -595,7 +595,8 @@ def write_qc_report(
         except Exception as e:  # report unreadable parts instead of crashing
             tris = np.zeros((0, 3, 3))
             print("Cannot read {}: {}".format(path, e), file=sys.stderr)
-        if len(tris) == 0:
+        if len(tris) == 0 or triangle_normals_areas(tris)[1].sum() <= 0:
+            # no triangles, or only degenerate ones
             warnings.append("The part {} is empty.".format(name))
             part_rows.append((name, 0, "-"))
         else:
