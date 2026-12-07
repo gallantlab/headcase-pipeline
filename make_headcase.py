@@ -1,11 +1,13 @@
 """Generate an MRI-compatible headcase from a 3D head model acquired with a Structure Sensor."""
 
 import argparse
+import json
 import os
-import shlex
 import shutil
 import subprocess as sp
+import sys
 import zipfile
+from importlib.metadata import version as package_version
 from tempfile import NamedTemporaryFile as Temp
 from tempfile import mkdtemp
 
@@ -19,16 +21,57 @@ DEFAULT_CUSTOMIZATIONS = os.path.join(cwd, "stls", "default_customizations.stl")
 
 
 def _call_blender(code):
-    """Call blender, while running the given code. If the filename doesn't exist,
-    save a new file in that location. New files will be initially cleared by deleting
-    all objects.
-    """
-    with Temp(mode="w") as tf:
-        cmd = "blender -b -P {script}".format(script=tf.name)
+    """Call blender, while running the given code.
 
+    Raises a RuntimeError if Blender cannot be run or if the code fails.
+    """
+    with Temp(mode="w", suffix=".py") as tf:
         tf.write(code)
         tf.flush()
-        sp.call(shlex.split(cmd))
+        # --python-exit-code makes blender return an error if the script fails
+        # (otherwise blender returns 0 even when the script raises an exception)
+        cmd = ["blender", "-b", "--python-exit-code", "1", "-P", tf.name]
+        try:
+            returncode = sp.call(cmd)
+        except FileNotFoundError:
+            raise RuntimeError(
+                "Cannot find the `blender` executable. Blender 2.79 needs to be "
+                "installed and available in the PATH."
+            )
+    if returncode != 0:
+        raise RuntimeError(
+            "Blender failed while generating the headcase (exit code {}). See the "
+            "messages printed by Blender above.".format(returncode)
+        )
+
+
+def _check_file(path, description):
+    if not os.path.isfile(path):
+        raise FileNotFoundError("{} not found: {}".format(description, path))
+
+
+def _find_obj(directory):
+    """Find the obj file of the head model in an unzipped directory."""
+    objs = []
+    for root, _, files in os.walk(directory):
+        if "__MACOSX" in root:
+            continue
+        objs += [
+            os.path.join(root, f)
+            for f in files
+            if f.lower().endswith(".obj") and not f.startswith(".")
+        ]
+    if len(objs) == 0:
+        raise FileNotFoundError("The zip file does not contain any .obj file")
+    for obj in objs:
+        if os.path.basename(obj) == "Model.obj":
+            return obj
+    if len(objs) > 1:
+        raise ValueError(
+            "The zip file contains more than one .obj file and none is called "
+            "Model.obj: {}".format([os.path.basename(o) for o in objs])
+        )
+    return objs[0]
 
 
 def meshlab_filter(ms):
@@ -174,16 +217,18 @@ def model_clean(infile, outfile):
     """
 
     clean_tmp = False
-    if infile.endswith("zip"):
+    if infile.lower().endswith("zip"):
+        _check_file(infile, "Input head model")
         path = mkdtemp()
         pkg = zipfile.ZipFile(infile)
         pkg.extractall(path)
         pkg.close()
         clean_tmp = True
 
-        infile = os.path.join(path, "Model.obj")
+        infile = _find_obj(path)
     else:
         infile = os.path.abspath(infile)
+        _check_file(infile, "Input head model")
     ms = pymeshlab.MeshSet(verbose=True)
     ms.load_new_mesh(infile)
 
@@ -198,7 +243,7 @@ def model_clean(infile, outfile):
         shutil.rmtree(path)
 
 
-def align_scan(infile, outfile):
+def align_scan(infile, outfile, n_starts=25, trim=0.0, info_file=None):
     """
     Automatically aligns a head scan and saves the aligned scan as an STL file.
 
@@ -208,14 +253,41 @@ def align_scan(infile, outfile):
         The path to the input scan file.
     outfile : str
         The path to save the aligned scan as an STL file.
+    n_starts : int, optional
+        Number of starting orientations tried by the alignment (1 to 25). With 1,
+        only the original orientation of the scan is used. Default is 25.
+    trim : float, optional
+        Fraction (between 0 and 1) of the worst-fitting vertices that are ignored by
+        the alignment. Default is 0 (use all vertices).
+    info_file : str, optional
+        If given, store the transformation and the alignment scores in this json
+        file.
+
+    Returns
+    -------
+    info : dict
+        Alignment scores and 4x4 transformation matrix (`info["matrix"]`) mapping
+        the coordinates of `infile` to the coordinates of `outfile`.
     """
     from cortex import formats
 
     from autocase3d.fmin_autograd import fit_xfm_autograd
 
-    new_pts, new_polys, opt_params = fit_xfm_autograd(infile)
-    print("Final params: ", opt_params)
+    new_pts, new_polys, info = fit_xfm_autograd(
+        infile, n_starts=n_starts, trim=trim, return_info=True
+    )
+    print("Final params: ", info["opt_params"])
     formats.write_stl(outfile, new_pts, new_polys)
+    if info_file is not None:
+        with open(info_file, "w") as f:
+            json.dump(info, f, indent=2)
+        print(f"Alignment transformation stored in {info_file}")
+    return info
+
+
+def default_report_path(outfile):
+    """Path of the QC report for a given output file."""
+    return os.path.splitext(outfile)[0] + "_qc.html"
 
 
 def gen_case(
@@ -225,7 +297,11 @@ def gen_case(
     casetype="s32",
     nparts=4,
     customizations=DEFAULT_CUSTOMIZATIONS,
-    expand_head_model=0.1):
+    expand_head_model=0.1,
+    report=None,
+    alignment=None,
+    params=None,
+):
     """
     Generate a headcase.
 
@@ -247,62 +323,136 @@ def gen_case(
         Default is 4.
     customizations : str, optional
         Path to the customizations file to remove additional parts from the headcase.
-        Default is `default_customizations.stl` in the `stls` folder.
+        Default is `default_customizations.stl` in the `stls` folder. If None, no
+        customizations are applied.
     expand_head_model : float, optional
         Factor (in mm) to expand the head model by. Default is 0.1.
+    report : str, optional
+        Path where the QC report (html) is stored. If None, no report is generated.
+    alignment : dict, optional
+        Information on the alignment returned by `align_scan`, shown in the report.
+    params : dict, optional
+        Additional parameters shown in the QC report.
+
+    Returns
+    -------
+    summary : dict or None
+        Summary of the QC report (`summary["warnings"]` lists detected problems),
+        or None if the report was not generated.
 
     Examples
     --------
     >>> gen_case("02aligned.stl", "head_case.zip", casetype="s64", nparts=2)
     """
 
-    customizations = os.path.abspath(customizations)
+    scanfile = os.path.abspath(scanfile)
+    _check_file(scanfile, "Aligned head model")
+    if customizations is not None:
+        customizations = os.path.abspath(customizations)
+        _check_file(customizations, "Customizations file")
     casefile = dict(
         s32="s32.stl", s64="s64.stl", n32="n32.stl", meg_ctf275="meg_ctf275.stl"
     )
     casefile = os.path.join(cwd, "stls", casefile[casetype])
+    _check_file(casefile, "Headcase model")
 
     cleanup = False
     if workdir is None:
         workdir = mkdtemp()
         cleanup = True
-
-    blender_params = dict(
-        preview=casefile,
-        scan=scanfile,
-        customizations=customizations,
-        tempdir=workdir,
-        nparts=nparts,
-        shrinking_factor=expand_head_model,
-    )
-    print("Generating head model by calling Blender with the following parameters:")
-    print(blender_params)
-    _call_blender(blender_carve_model_template.format(**blender_params))
+    workdir = os.path.abspath(workdir)
+    os.makedirs(workdir, exist_ok=True)
 
     pieces = {
         2: ["back.stl", "front.stl"],
         4: ["back_bottom.stl", "back_top.stl", "front_bottom.stl", "front_top.stl"],
     }
-    with zipfile.ZipFile(outfile, mode="w") as pkg:
-        for fn in pieces[nparts]:
-            pkg.write(os.path.join(workdir, fn), fn)
+    parts = {fn: os.path.join(workdir, fn) for fn in pieces[nparts]}
+    summary = None
+    try:
+        # remove parts from previous runs, so that they cannot end up in the output
+        for path in parts.values():
+            if os.path.exists(path):
+                os.remove(path)
 
-    if cleanup:
-        shutil.rmtree(workdir)
+        blender_params = dict(
+            preview=casefile,
+            scan=scanfile,
+            customizations=customizations,
+            tempdir=workdir,
+            nparts=nparts,
+            shrinking_factor=float(expand_head_model),
+        )
+        print("Generating head model by calling Blender with the following parameters:")
+        print(blender_params)
+        _call_blender(blender_carve_model_template.format(**blender_params))
+
+        missing = [fn for fn, path in parts.items() if not os.path.isfile(path)]
+        if missing:
+            raise RuntimeError(
+                "Blender did not generate the following parts of the headcase: "
+                "{}. See the messages printed by Blender above.".format(missing)
+            )
+        with zipfile.ZipFile(outfile, mode="w") as pkg:
+            for fn, path in parts.items():
+                pkg.write(path, fn)
+        print(f"Headcase stored in {outfile}")
+
+        if report is not None:
+            summary = _make_report(
+                report,
+                scanfile,
+                casefile,
+                customizations,
+                parts,
+                alignment,
+                dict(
+                    params or {},
+                    output=outfile,
+                    headcoil=casetype,
+                    nparts=nparts,
+                    customizations=customizations,
+                    expand_head_model=expand_head_model,
+                ),
+            )
+    finally:
+        if cleanup:
+            shutil.rmtree(workdir)
+    return summary
+
+
+def _make_report(report, scanfile, casefile, customizations, parts, alignment, params):
+    """Generate the QC report. Problems with the report never stop the pipeline."""
+    try:
+        from qc_report import write_qc_report
+
+        print("Generating QC report")
+        summary = write_qc_report(
+            report,
+            scanfile,
+            casefile,
+            customizations=customizations,
+            parts=parts,
+            params=params,
+            alignment=alignment,
+        )
+    except Exception as e:
+        print(f"WARNING: could not generate the QC report: {e!r}", file=sys.stderr)
+        return None
+    print(f"QC report stored in {report}")
+    if summary["warnings"]:
+        print("\nWARNING: CHECK THE HEADCASE BEFORE PRINTING IT", file=sys.stderr)
+        for warning in summary["warnings"]:
+            print(f" - {warning}", file=sys.stderr)
+        print(f"See {report}\n", file=sys.stderr)
+    else:
+        print("The automatic checks did not detect any problem.")
+    return summary
 
 
 def pymeshlab_version():
     """Return the version of PyMeshLab installed."""
-    out = sp.check_output(
-        [
-            "python",
-            "-c",
-            "import pymeshlab ; pymeshlab.pmeshlab.print_pymeshlab_version()",
-        ]
-    )
-    # b'PyMeshLab 2021.10 based on MeshLab 2021.10d\n'
-    version = Version(out.decode().split()[1])
-    return version
+    return Version(package_version("pymeshlab"))
 
 
 def pipeline(
@@ -313,6 +463,9 @@ def pipeline(
     workdir=None,
     customizations=DEFAULT_CUSTOMIZATIONS,
     expand_head_model=0.1,
+    report=None,
+    alignment_starts=25,
+    alignment_trim=0.0,
 ):
     """
     Run the pipeline to generate a head case from a head model.
@@ -335,6 +488,17 @@ def pipeline(
         Customizations for the head case, default is `default_customizations.stl`.
     expand_head_model : float, optional
         Factor (in mm) to expand the head model by, default is 0.1.
+    report : str, optional
+        Path where the QC report (html) is stored. If None, no report is generated.
+    alignment_starts : int, optional
+        Number of starting orientations tried by the alignment, default is 25.
+    alignment_trim : float, optional
+        Fraction of the worst-fitting vertices ignored by the alignment, default 0.
+
+    Returns
+    -------
+    summary : dict or None
+        Summary of the QC report, or None if the report was not generated.
 
     Notes
     -----
@@ -356,25 +520,36 @@ def pipeline(
         print(f"Intermediate files will be stored in in {working_dir}")
     else:
         working_dir = mkdtemp()
-    cleaned = os.path.join(working_dir, "01cleaned.ply")
-    aligned = os.path.join(working_dir, "02aligned.stl")
-    print("Cleaning head model")
-    model_clean(infile, cleaned)
-    print("Aligning head model")
-    align_scan(cleaned, aligned)
-    print("Making head case")
-    gen_case(
-        aligned,
-        outfile,
-        working_dir,
-        casetype=casetype,
-        nparts=nparts,
-        customizations=customizations,
-        expand_head_model=expand_head_model
-    )
-
-    if workdir is None:
-        shutil.rmtree(working_dir)
+    try:
+        cleaned = os.path.join(working_dir, "01cleaned.ply")
+        aligned = os.path.join(working_dir, "02aligned.stl")
+        alignment_file = os.path.join(working_dir, "alignment.json")
+        print("Cleaning head model")
+        model_clean(infile, cleaned)
+        print("Aligning head model")
+        alignment = align_scan(
+            cleaned,
+            aligned,
+            n_starts=alignment_starts,
+            trim=alignment_trim,
+            info_file=alignment_file,
+        )
+        print("Making head case")
+        return gen_case(
+            aligned,
+            outfile,
+            working_dir,
+            casetype=casetype,
+            nparts=nparts,
+            customizations=customizations,
+            expand_head_model=expand_head_model,
+            report=report,
+            alignment=alignment,
+            params=dict(input=infile),
+        )
+    finally:
+        if workdir is None:
+            shutil.rmtree(working_dir)
 
 
 if __name__ == "__main__":
@@ -420,7 +595,7 @@ if __name__ == "__main__":
         "If this flag is used, the intermediate models are stored "
         "in the working directory and not deleted. "
         "This option is useful for manual tuning of the alignment, "
-        "in combination with the flag --generated-headcase-only",
+        "in combination with the flag --generate-headcase-only",
     )
     parser.add_argument(
         "--generate-headcase-only",
@@ -448,7 +623,43 @@ if __name__ == "__main__":
         "model. It is not recommended to pass a value greater than 1 mm or less than "
         "-1 mm.",
     )
+    parser.add_argument(
+        "--alignment-starts",
+        type=int,
+        default=25,
+        help="Number of starting orientations tried by the automatic alignment "
+        "(between 1 and 25). The orientation with the best score is used. With the "
+        "default (25), the alignment can recover from head models that are upside "
+        "down or flipped. Pass 1 to use only the original orientation of the head "
+        "model (faster; this was the behavior of previous versions).",
+    )
+    parser.add_argument(
+        "--alignment-trim",
+        type=float,
+        default=0.0,
+        help="Fraction (between 0 and 0.5) of the head model that is ignored by the "
+        "automatic alignment. The vertices that fit worst are ignored. This can "
+        "help when the head model includes extra parts such as the shoulders "
+        "(try 0.1 or 0.2). Default: 0 (use the entire head model).",
+    )
+    parser.add_argument(
+        "--qc-report",
+        type=str,
+        default=None,
+        help="Path of the QC report (*.html). The report shows the head model "
+        "inside the headcase and the results of some automatic checks. By default "
+        "it is stored next to the output file (e.g., Headcase_qc.html).",
+    )
+    parser.add_argument(
+        "--no-qc-report",
+        action="store_true",
+        help="Do not generate the QC report.",
+    )
     args = parser.parse_args()
+    if not 1 <= args.alignment_starts <= 25:
+        parser.error("--alignment-starts must be between 1 and 25")
+    if not 0 <= args.alignment_trim <= 0.5:
+        parser.error("--alignment-trim must be between 0 and 0.5")
     infile = os.path.abspath(args.infile)
     outfile = os.path.abspath(args.outfile)
     casetype = args.headcoil
@@ -457,6 +668,12 @@ if __name__ == "__main__":
     customizations = args.customizations_file
     generate_headcase_only = args.generate_headcase_only
     expand_head_model = args.expand_head_model
+    if args.no_qc_report:
+        report = None
+    elif args.qc_report is not None:
+        report = os.path.abspath(args.qc_report)
+    else:
+        report = default_report_path(outfile)
 
     if generate_headcase_only:
         print("Making head case")
@@ -468,6 +685,8 @@ if __name__ == "__main__":
             workdir=workdir,
             customizations=customizations,
             expand_head_model=expand_head_model,
+            report=report,
+            params=dict(input=infile),
         )
     else:
         pipeline(
@@ -478,4 +697,7 @@ if __name__ == "__main__":
             workdir=workdir,
             customizations=customizations,
             expand_head_model=expand_head_model,
+            report=report,
+            alignment_starts=args.alignment_starts,
+            alignment_trim=args.alignment_trim,
         )

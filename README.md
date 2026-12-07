@@ -25,26 +25,48 @@ python make_headcase.py Model.zip Headcase.zip --headcoil s32
 Several options are available, including whether the headcase should be split in two parts (front and back) or in four parts (front-top, front-bottom, back-top, back-bottom). Four parts (the default) can be printed more easily on most 3D printers, but they might require gluing together the top and bottom parts. To see all options, run
 
 ```bash
-python make_headcases.py --help
+python make_headcase.py --help
 ```
+
+### Checking the headcase before printing
+
+Together with the headcase, the pipeline stores a QC report next to the output file (for example, `Headcase_qc.html`). **Open the report in a browser before printing the headcase.** The report shows
+
+- the head model inside the headcase from six directions and on three slices, to check that the head is oriented correctly;
+- the thickness of the headcase around the head, with the parts of the head that stick out of the headcase highlighted in red;
+- the approximate size of the head (circumference, breadth, length), to be compared with a tape measure or caliper measurement of the participant. A large difference means that the scale of the 3D scan is wrong;
+- the alignment score, and a list of warnings if any of the automatic checks fails.
+
+The same warnings are printed in the terminal at the end of the pipeline. The location of the report can be changed with `--qc-report`, and the report can be disabled with `--no-qc-report`.
+
+Note that the thresholds used by the automatic checks are heuristics: a report without warnings does not replace looking at the images.
+
+### Automatic alignment
+
+The head model is aligned to the headcase by fitting it to a statistical model of head shapes. By default the alignment is started from 25 different orientations of the head model, and the orientation with the best score is used. This allows the pipeline to recover from head models that are upside down or flipped front-back, at the cost of 1-2 additional minutes. To use only the original orientation of the head model (as in previous versions of the pipeline), pass `--alignment-starts 1`.
+
+If the head model includes parts that do not belong to the head (shoulders, floating pieces), the option `--alignment-trim` makes the alignment ignore the part of the head model that fits worst. For example, `--alignment-trim 0.1` ignores 10% of the head model. This option is experimental and disabled by default.
 
 ### Performing manual adjustments
 The automatic pipeline should work well in most cases. However, if it's necessary to manually tune the alignment of the head model, it's possible to specify a working directory.
 
 ```bash
-python make_headcases.py --workdir /path/to/workdir Model.zip Headcase.zip --headcoil s32
+python make_headcase.py --workdir /path/to/workdir Model.zip Headcase.zip --headcoil s32
 ```
 
 In this case, the intermediate files will be stored in the working directory and not deleted at the end. The intermediate files are 
-- `01cleaned.ply` for the cleaned head model, and 
-- `02aligned.stl` for the aligned head model
+- `01cleaned.ply` for the cleaned head model,
+- `02aligned.stl` for the aligned head model, and
+- `alignment.json` with the alignment scores and the 4x4 transformation matrix that maps `01cleaned.ply` onto `02aligned.stl`.
 
 To manually refine the alignment, `02aligned.stl` can be loaded in blender with the desired headcase model (stored under the `stls` directory of this repository).
 Finally, the headcase can be generated with
 
 ```bash
-python make_headcases.py --headcoil s32 --generate-headcase-only /path/to/workdir/02aligned.stl Headcase.zip
+python make_headcase.py --headcoil s32 --generate-headcase-only /path/to/workdir/02aligned.stl Headcase.zip
 ```
+
+A QC report is generated also in this case, so the manual alignment can be checked before printing.
 
 ## Running with Docker
 
@@ -112,8 +134,12 @@ The pipeline also requires
 
 ## Common problems
 
-- The participant's head is not aligned correctly inside the headcase (turned upside down, flipped front-back, etc.): this problem can be caused by a 3D model that covers too much of the participant's shoulders. To solve this problem, the head model can be modified in MeshLab or Blender to remove the shoulders. Alternatively, the participant's head can be scanned again with a tighter bounding box only around the head. Please refer to the [scanning recommendations](docs/glab_headcase_pipeline.md) for examples of the bounding box.
+- The participant's head is not aligned correctly inside the headcase (turned upside down, flipped front-back, etc.): the QC report will show this problem. It can be caused by a 3D model that covers too much of the participant's shoulders. To solve this problem, the head model can be modified in MeshLab or Blender to remove the shoulders. Alternatively, the participant's head can be scanned again with a tighter bounding box only around the head. Please refer to the [scanning recommendations](docs/glab_headcase_pipeline.md) for examples of the bounding box.
 - The participant reports that the headcase is too tight, especially on the cheeckbones: this is a known problem that can occur for some participants. We are currently working on a solution for this problem. A potential solution is to increase the amount of expansion of the head model by passing a higher value to the `--expand-head-model` parameter. Please refer to the help message of `make_headcase.py` for more information.
+
+## Running the tests
+
+The tests can be run with `pytest tests`. They do not require Blender.
 
 ## Getting help
 

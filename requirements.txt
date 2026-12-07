@@ -6,3 +6,5 @@ numpy
 scipy
 scikit-learn
 cython<3.0
+matplotlib
+packaging
