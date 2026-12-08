@@ -102,6 +102,21 @@ def test_report_good_fit(tmp_path):
     assert text.count("data:image/png;base64,") == 4  # overview, slices, wall thickness, parts
 
 
+@pytest.mark.parametrize("casetype", ["s32", "s64"])
+def test_report_neck_is_not_flagged(tmp_path, casetype):
+    # The neck leaves the headcase through the opening at the bottom, and this is
+    # not a problem. s64.stl has stray vertices 50 mm below the actual bottom of the
+    # model, which must not move the bottom used by the check.
+    neck = icosphere() * [45, 90, 50] + [0, -80, -5]
+    write_stl(tmp_path / "head.stl", np.concatenate([fake_head(), neck]))
+    case = "stls/{}.stl".format(casetype)
+    summary = qc_report.write_qc_report(
+        str(tmp_path / "qc.html"), str(tmp_path / "head.stl"), case, CUSTOMIZATIONS
+    )
+    assert summary["poke_area_mm2"] == 0
+    assert not any("sticks out" in w for w in summary["warnings"])
+
+
 def test_report_flags_problems(tmp_path):
     # head shifted 30 mm towards the back: it sticks out of the headcase
     write_stl(tmp_path / "shifted.stl", fake_head(shift_z=-30))

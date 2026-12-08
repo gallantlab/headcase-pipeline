@@ -205,7 +205,8 @@ def analyze_fit(head_points, case_tris, customization_tris, rng):
     back : boolean array (n,)
         True for the samples in the back half of the headcase, above the neck.
     """
-    signed = SignedDistance(case_tris, rng)(head_points)
+    case_distance = SignedDistance(case_tris, rng)
+    signed = case_distance(head_points)
     removed = np.zeros(len(head_points), dtype=bool)
     if customization_tris is not None:
         # only the points inside the bounding box can be inside the customizations
@@ -226,7 +227,9 @@ def analyze_fit(head_points, case_tris, customization_tris, rng):
     wall = np.where(covered, -signed, np.nan)
     # In the back half of the headcase the only opening is at the bottom (neck).
     # A head that sticks out anywhere else is too big or misaligned.
-    bottom = case_tris[..., 1].min()
+    # The bottom is taken from the surface samples and not from the vertices: stray
+    # zero-area triangles far below the model (as in s64.stl) are never sampled.
+    bottom = case_distance.points[:, 1].min()
     back = (head_points[:, 2] < 0) & (head_points[:, 1] > bottom + BOTTOM_MARGIN)
     poke = back & (signed > 0.5) & ~removed
     return wall, poke, back
@@ -605,7 +608,8 @@ def write_qc_report(
             part_rows.append((name, len(tris), "{:.0f} × {:.0f} × {:.0f}".format(*size)))
 
     # --- figures
-    center = (case_tris.reshape(-1, 3).min(0) + case_tris.reshape(-1, 3).max(0)) / 2
+    # bounding box of the surface samples: it ignores stray zero-area triangles
+    center = (case[0].min(0) + case[0].max(0)) / 2
     center = np.round(center)
     half_size = 150.0
     # every rendered sample takes the values of the closest analyzed sample
