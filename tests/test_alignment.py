@@ -53,6 +53,13 @@ def test_trimmed_objective_ignores_outliers(gmm, model_points):
     assert prob(np.zeros(6), feats, gmm, 0.1) <= clean
     assert np.all(np.isfinite(prob_grad(np.zeros(6), feats, gmm, 0.1)))
 
+    # When trim > 0, suspect is checked against the trimmed objective so outliers
+    # do not trigger a false warning even though the untrimmed score is huge.
+    _, _, info = align_features(feats, gmm, n_starts=1, trim=0.1, maxiter=5, disp=False)
+    assert info["final_score"] > SUSPECT_SCORE
+    assert info["final_objective"] <= SUSPECT_SCORE
+    assert not info["suspect"]
+
 
 def _misalign(points, angles, trans):
     out = points.copy()

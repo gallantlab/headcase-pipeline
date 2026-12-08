@@ -196,7 +196,8 @@ def align_features(
         subset = slice(None)
         if n_points > coarse_points:
             subset = onp.sort(rng.choice(n_points, coarse_points, replace=False))
-        for name, pose in zip([p[0] for p in poses], poses):
+        for pose in poses:
+            name = pose[0]
             feats = posed(pose, subset)
             params = scipy.optimize.fmin_bfgs(
                 prob,
@@ -230,14 +231,16 @@ def align_features(
 
     final_feats = onp.hstack([onp.dot(xyz, rmat) + trans, other])
     final_score = float(-gmm.score(final_feats))
+    final_objective = float(prob(onp.zeros(6), final_feats, gmm, trim))
+    check_score = final_objective if trim > 0 else final_score
     info = dict(
         n_starts=len(poses),
         trim=float(trim),
         selected_start=poses[best][0],
         opt_params=[float(p) for p in opt_params],
         final_score=final_score,
-        final_objective=float(prob(onp.zeros(6), final_feats, gmm, trim)),
-        suspect=bool(not final_score <= SUSPECT_SCORE),
+        final_objective=final_objective,
+        suspect=bool(not check_score <= SUSPECT_SCORE),
         suspect_threshold=SUSPECT_SCORE,
         candidates=[
             dict(start=c["start"], coarse_score=c["coarse_score"]) for c in candidates
@@ -284,12 +287,15 @@ def fit_xfm_autograd(infile, n_starts=25, trim=0.0, return_info=False, **fmin_kw
     )
     info["init_score"] = init_score
     print("Final score:", info["final_score"])
+    if trim > 0:
+        print("Final trimmed score:", info["final_objective"])
     if info["suspect"]:
+        shown_score = info["final_objective"] if trim > 0 else info["final_score"]
         print(
             "WARNING: the final alignment score ({:.2f}) is higher than {}. The head "
             "model is probably NOT aligned correctly. Check the QC report and the "
             "aligned model before printing the headcase.".format(
-                info["final_score"], SUSPECT_SCORE
+                shown_score, SUSPECT_SCORE
             ),
             file=sys.stderr,
         )

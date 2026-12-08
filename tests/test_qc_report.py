@@ -48,6 +48,7 @@ def fake_head(shift_z=0.0, scale=1.0):
 
 
 def test_read_stl_binary_and_ascii(tmp_path):
+    assert qc_report.split_bodies(np.zeros((0, 3, 3))) == []
     tris = icosphere(1)
     write_stl(tmp_path / "binary.stl", tris)
     np.testing.assert_allclose(qc_report.read_stl(tmp_path / "binary.stl"), tris, atol=1e-6)

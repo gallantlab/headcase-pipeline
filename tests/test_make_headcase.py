@@ -59,7 +59,6 @@ exec(compile(open(script).read(), script, "exec"), {{"__name__": "__main__"}})
 
 @pytest.fixture
 def make_headcase(tmp_path, monkeypatch):
-    pytest.importorskip("pymeshlab")
     pytest.importorskip("matplotlib")
     import make_headcase
 

@@ -120,6 +120,8 @@ def split_bodies(tris):
     from scipy.sparse import coo_matrix
     from scipy.sparse.csgraph import connected_components
 
+    if len(tris) == 0:
+        return []
     _, index = np.unique(tris.reshape(-1, 3).round(4), axis=0, return_inverse=True)
     index = index.reshape(-1, 3)
     n = index.max() + 1
@@ -227,9 +229,10 @@ def analyze_fit(head_points, case_tris, customization_tris, rng):
     wall = np.where(covered, -signed, np.nan)
     # In the back half of the headcase the only opening is at the bottom (neck).
     # A head that sticks out anywhere else is too big or misaligned.
-    # The bottom is taken from the surface samples and not from the vertices: stray
-    # zero-area triangles far below the model (as in s64.stl) are never sampled.
-    bottom = case_distance.points[:, 1].min()
+    # The bottom is taken from a low percentile of the surface samples and not from
+    # the vertices: stray tiny/zero-area components far below the model (as in
+    # s64.stl) are ignored deterministically.
+    bottom = float(np.percentile(case_distance.points[:, 1], 0.01))
     back = (head_points[:, 2] < 0) & (head_points[:, 1] > bottom + BOTTOM_MARGIN)
     poke = back & (signed > 0.5) & ~removed
     return wall, poke, back
@@ -347,7 +350,7 @@ def figure_parts(parts_tris, rng):
 
     images = []
     for name, tris in parts_tris.items():
-        points, normals = sample_surface(tris, 2500000, rng)
+        points, normals = sample_surface(tris, 800000, rng)
         low, high = points.min(0), points.max(0)
         center, extent = (low + high) / 2, high - low
         thin = int(np.argmin(extent))
@@ -407,7 +410,7 @@ def figure_slices(head_points, case_points, custom_points, center):
             "y (bottom - top)",
         ),
         (
-            "Horizontal slice (y = {:.0f})".format(center[1]),
+            "Horizontal slice (y = {:.0f})".format(center[1] + 0.0),
             1,
             center[1],
             0,
@@ -534,10 +537,16 @@ def write_qc_report(
 
     # --- alignment
     if alignment is not None and alignment.get("suspect"):
+        trim = alignment.get("trim", 0)
+        score = (
+            alignment["final_objective"]
+            if trim and "final_objective" in alignment
+            else alignment["final_score"]
+        )
         warnings.append(
             "The alignment score ({:.2f}) is higher than {:g}: the head model is "
             "probably not aligned correctly.".format(
-                alignment["final_score"], alignment["suspect_threshold"]
+                score, alignment["suspect_threshold"]
             )
         )
 
@@ -608,8 +617,10 @@ def write_qc_report(
             part_rows.append((name, len(tris), "{:.0f} × {:.0f} × {:.0f}".format(*size)))
 
     # --- figures
-    # bounding box of the surface samples: it ignores stray zero-area triangles
-    center = (case[0].min(0) + case[0].max(0)) / 2
+    # robust bounds of the surface samples: ignore stray tiny/zero-area components
+    center = (
+        np.percentile(case[0], 0.01, axis=0) + np.percentile(case[0], 99.99, axis=0)
+    ) / 2
     center = np.round(center)
     half_size = 150.0
     # every rendered sample takes the values of the closest analyzed sample
@@ -689,13 +700,20 @@ def write_qc_report(
         ),
     ]
     if alignment is not None:
+        trim = alignment.get("trim", 0)
+        if trim and "final_objective" in alignment:
+            score_text = "{:.2f} (trimmed {:.0f}%; untrimmed: {:.2f}; flagged above {:g})".format(
+                alignment["final_objective"],
+                100 * trim,
+                alignment["final_score"],
+                alignment["suspect_threshold"],
+            )
+        else:
+            score_text = "{:.2f} (flagged above {:g})".format(
+                alignment["final_score"], alignment["suspect_threshold"]
+            )
         rows += [
-            (
-                "Alignment score (lower is better)",
-                "{:.2f} (flagged above {:g})".format(
-                    alignment["final_score"], alignment["suspect_threshold"]
-                ),
-            ),
+            ("Alignment score (lower is better)", score_text),
             (
                 "Alignment start",
                 "{} (of {})".format(

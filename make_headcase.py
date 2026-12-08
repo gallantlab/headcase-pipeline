@@ -11,7 +11,6 @@ from importlib.metadata import version as package_version
 from tempfile import NamedTemporaryFile as Temp
 from tempfile import mkdtemp
 
-import pymeshlab
 from packaging.version import Version
 
 from blender_code import blender_carve_model_template
@@ -54,7 +53,7 @@ def _find_obj(directory):
     """Find the obj file of the head model in an unzipped directory."""
     objs = []
     for root, _, files in os.walk(directory):
-        if "__MACOSX" in root:
+        if "__MACOSX" in os.path.relpath(root, directory).split(os.sep):
             continue
         objs += [
             os.path.join(root, f)
@@ -76,6 +75,8 @@ def _find_obj(directory):
 
 def meshlab_filter(ms):
     """Apply mesh filters to clean and process a 3D model using PyMeshLab."""
+    import pymeshlab
+
     # "Transform: Move, Translate, Center"
     ms.apply_filter(filter_name="compute_matrix_from_translation")
     # "Transform: Rotate"
@@ -216,31 +217,32 @@ def model_clean(infile, outfile):
     >>> model_clean("input.zip", "output.ply")
     """
 
-    clean_tmp = False
-    if infile.lower().endswith("zip"):
-        _check_file(infile, "Input head model")
-        path = mkdtemp()
-        pkg = zipfile.ZipFile(infile)
-        pkg.extractall(path)
-        pkg.close()
-        clean_tmp = True
+    import pymeshlab
 
-        infile = _find_obj(path)
-    else:
-        infile = os.path.abspath(infile)
-        _check_file(infile, "Input head model")
-    ms = pymeshlab.MeshSet(verbose=True)
-    ms.load_new_mesh(infile)
+    path = None
+    try:
+        if infile.lower().endswith("zip"):
+            _check_file(infile, "Input head model")
+            path = mkdtemp()
+            with zipfile.ZipFile(infile) as pkg:
+                pkg.extractall(path)
+            infile = _find_obj(path)
+        else:
+            infile = os.path.abspath(infile)
+            _check_file(infile, "Input head model")
+        ms = pymeshlab.MeshSet(verbose=True)
+        ms.load_new_mesh(infile)
 
-    PYMESHLAB_VERSION = pymeshlab_version()
-    if PYMESHLAB_VERSION >= Version("2022.2"):
-        ms = meshlab_filter(ms)
-    else:
-        ms = meshlab_filter_pre2022(ms)
+        PYMESHLAB_VERSION = pymeshlab_version()
+        if PYMESHLAB_VERSION >= Version("2022.2"):
+            ms = meshlab_filter(ms)
+        else:
+            ms = meshlab_filter_pre2022(ms)
 
-    ms.save_current_mesh(outfile)
-    if clean_tmp:
-        shutil.rmtree(path)
+        ms.save_current_mesh(outfile)
+    finally:
+        if path is not None:
+            shutil.rmtree(path)
 
 
 def align_scan(infile, outfile, n_starts=25, trim=0.0, info_file=None):
@@ -642,7 +644,8 @@ if __name__ == "__main__":
         "help when the head model includes extra parts such as the shoulders "
         "(try 0.1 or 0.2). Default: 0 (use the entire head model).",
     )
-    parser.add_argument(
+    qc_group = parser.add_mutually_exclusive_group()
+    qc_group.add_argument(
         "--qc-report",
         type=str,
         default=None,
@@ -650,7 +653,7 @@ if __name__ == "__main__":
         "inside the headcase and the results of some automatic checks. By default "
         "it is stored next to the output file (e.g., Headcase_qc.html).",
     )
-    parser.add_argument(
+    qc_group.add_argument(
         "--no-qc-report",
         action="store_true",
         help="Do not generate the QC report.",
