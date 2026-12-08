@@ -67,10 +67,13 @@ def write_stl(path, vertices, faces):
 def weld(tris):
     """Merge identical vertices of a triangle soup.
 
-    Returns vertices (n, 3) and faces (m, 3). Triangles that use the same vertex
-    twice are removed.
+    Returns vertices (n, 3) and faces (m, 3). Degenerate triangles (two vertices
+    equal) and duplicate faces are removed; pairs of identical triangles with
+    opposite orientation cancel each other out.
     """
     tris = np.asarray(tris, dtype=float)
+    if len(tris) == 0:
+        return np.zeros((0, 3), dtype=float), np.zeros((0, 3), dtype=int)
     vertices, index = np.unique(tris.reshape(-1, 3), axis=0, return_inverse=True)
     faces = index.reshape(-1, 3)
     ok = (
@@ -78,7 +81,36 @@ def weld(tris):
         & (faces[:, 1] != faces[:, 2])
         & (faces[:, 2] != faces[:, 0])
     )
-    return vertices, faces[ok]
+    faces = faces[ok]
+    if len(faces) == 0:
+        return vertices, faces
+    # Deduplicate faces sharing the same 3 vertices; opposite-winding pairs
+    # (zero-volume back-to-back fins, as in stls/n32.stl) cancel out.
+    sorted_faces = np.sort(faces, axis=1)
+    _, inverse, counts = np.unique(
+        sorted_faces, axis=0, return_inverse=True, return_counts=True
+    )
+    inverse = inverse.ravel()
+    if not np.any(counts > 1):
+        return vertices, faces
+    keep = counts[inverse] == 1
+    extra = []
+    for group in np.where(counts > 1)[0]:
+        idx = np.where(inverse == group)[0]
+        group_faces = faces[idx]
+        pos = np.argmin(group_faces, axis=1)
+        v1 = group_faces[np.arange(len(group_faces)), (pos + 1) % 3]
+        v2 = group_faces[np.arange(len(group_faces)), (pos + 2) % 3]
+        parity = np.where(v1 < v2, 1, -1)
+        net = int(parity.sum())
+        if net > 0:
+            extra.append(group_faces[np.where(parity > 0)[0][0]])
+        elif net < 0:
+            extra.append(group_faces[np.where(parity < 0)[0][0]])
+    kept = faces[keep]
+    if extra:
+        kept = np.vstack([kept, np.asarray(extra, dtype=faces.dtype)])
+    return vertices, kept
 
 
 def boundary_edges(faces):
@@ -90,6 +122,38 @@ def boundary_edges(faces):
     return edges[counts[inverse.ravel()] == 1]
 
 
+def _boundary_loops(edges):
+    """Decompose directed boundary edges (n, 2) into edge-disjoint simple cycles."""
+    outgoing = {}
+    for u, v in edges:
+        outgoing.setdefault(int(u), []).append(int(v))
+    loops = []
+    for start in list(outgoing):
+        while outgoing[start]:
+            path = [start]
+            seen = {start: 0}
+            cur = start
+            while outgoing.get(cur):
+                nxt = outgoing[cur].pop()
+                if nxt in seen:
+                    cycle_verts = path[seen[nxt] :]
+                    loops.append(
+                        np.column_stack(
+                            [cycle_verts, cycle_verts[1:] + [cycle_verts[0]]]
+                        )
+                    )
+                    del path[seen[nxt] + 1 :]
+                    seen = {v: i for i, v in enumerate(path)}
+                    cur = path[-1]
+                else:
+                    seen[nxt] = len(path)
+                    path.append(nxt)
+                    cur = nxt
+            if len(path) > 1:
+                loops.append(np.column_stack([path[:-1], path[1:]]))
+    return loops
+
+
 def cap_holes(vertices, faces):
     """Close the holes of a mesh, connecting each boundary loop to its center.
 
@@ -98,19 +162,13 @@ def cap_holes(vertices, faces):
 
     Returns the new vertices and faces, and the number of holes that were closed.
     """
-    from scipy.sparse import coo_matrix
-    from scipy.sparse.csgraph import connected_components
-
     edges = boundary_edges(faces)
     if len(edges) == 0:
         return vertices, faces, 0
     n = len(vertices)
-    graph = coo_matrix((np.ones(len(edges)), (edges[:, 0], edges[:, 1])), shape=(n, n))
-    _, labels = connected_components(graph, directed=False)
-    loops = np.unique(labels[edges[:, 0]])
+    loops = _boundary_loops(edges)
     new_vertices, new_faces = [vertices], [faces]
-    for ii, loop in enumerate(loops):
-        loop_edges = edges[labels[edges[:, 0]] == loop]
+    for ii, loop_edges in enumerate(loops):
         center = vertices[np.unique(loop_edges)].mean(0)
         new_vertices.append(center[None])
         # the boundary edges are reversed, so that the new triangles have the same
@@ -175,9 +233,9 @@ def head_manifold(scanfile, expand_head_model=0.1):
     Returns the manifold and the number of holes that were closed.
     """
     vertices, faces = weld(read_stl(scanfile))
-    vertices, faces, n_holes = cap_holes(vertices, faces)
     if expand_head_model:
         vertices = vertices + expand_head_model * vertex_normals(vertices, faces)
+    vertices, faces, n_holes = cap_holes(vertices, faces)
     try:
         return _to_manifold(vertices, faces, "head model"), n_holes
     except ValueError as e:
