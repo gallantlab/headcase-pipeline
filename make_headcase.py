@@ -254,7 +254,7 @@ def model_clean(infile, outfile):
             shutil.rmtree(path)
 
 
-def align_scan(infile, outfile, n_starts=25, trim=0.0, info_file=None):
+def align_scan(infile, outfile, n_starts=25, info_file=None):
     """
     Automatically aligns a head scan and saves the aligned scan as an STL file.
 
@@ -267,9 +267,6 @@ def align_scan(infile, outfile, n_starts=25, trim=0.0, info_file=None):
     n_starts : int, optional
         Number of starting orientations tried by the alignment (1 to 25). With 1,
         only the original orientation of the scan is used. Default is 25.
-    trim : float, optional
-        Fraction in [0, 1) of the worst-fitting vertices that are ignored by
-        the alignment. Default is 0 (use all vertices).
     info_file : str, optional
         If given, store the transformation and the alignment scores in this json
         file.
@@ -285,7 +282,7 @@ def align_scan(infile, outfile, n_starts=25, trim=0.0, info_file=None):
     from autocase3d.fmin_autograd import fit_xfm_autograd
 
     new_pts, new_polys, info = fit_xfm_autograd(
-        infile, n_starts=n_starts, trim=trim, return_info=True
+        infile, n_starts=n_starts, return_info=True
     )
     print("Final params: ", info["opt_params"])
     formats.write_stl(outfile, new_pts, new_polys)
@@ -479,7 +476,6 @@ def pipeline(
     expand_head_model=0.1,
     report=None,
     alignment_starts=25,
-    alignment_trim=0.0,
 ):
     """
     Run the pipeline to generate a head case from a head model.
@@ -506,8 +502,6 @@ def pipeline(
         Path where the QC report (html) is stored. If None, no report is generated.
     alignment_starts : int, optional
         Number of starting orientations tried by the alignment, default is 25.
-    alignment_trim : float, optional
-        Fraction of the worst-fitting vertices ignored by the alignment, default 0.
 
     Returns
     -------
@@ -547,7 +541,6 @@ def pipeline(
             cleaned,
             aligned,
             n_starts=alignment_starts,
-            trim=alignment_trim,
             info_file=alignment_file,
         )
         print("Making head case")
@@ -649,15 +642,6 @@ if __name__ == "__main__":
         "down or flipped. Pass 1 to use only the original orientation of the head "
         "model (faster; this was the behavior of previous versions).",
     )
-    parser.add_argument(
-        "--alignment-trim",
-        type=float,
-        default=0.0,
-        help="Fraction (between 0 and 0.5) of the head model that is ignored by the "
-        "automatic alignment. The vertices that fit worst are ignored. This can "
-        "help when the head model includes extra parts such as the shoulders "
-        "(try 0.1 or 0.2). Default: 0 (use the entire head model).",
-    )
     qc_group = parser.add_mutually_exclusive_group()
     qc_group.add_argument(
         "--qc-report",
@@ -675,8 +659,6 @@ if __name__ == "__main__":
     args = parser.parse_args()
     if not 1 <= args.alignment_starts <= 25:
         parser.error("--alignment-starts must be between 1 and 25")
-    if not 0 <= args.alignment_trim <= 0.5:
-        parser.error("--alignment-trim must be between 0 and 0.5")
     infile = os.path.abspath(args.infile)
     outfile = os.path.abspath(args.outfile)
     casetype = args.headcoil
@@ -716,5 +698,4 @@ if __name__ == "__main__":
             expand_head_model=expand_head_model,
             report=report,
             alignment_starts=args.alignment_starts,
-            alignment_trim=args.alignment_trim,
         )

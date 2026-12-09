@@ -592,18 +592,23 @@ def write_qc_report(
 
     # --- alignment
     if alignment is not None and alignment.get("suspect"):
-        trim = alignment.get("trim", 0)
-        score = (
-            alignment["final_objective"]
-            if trim and "final_objective" in alignment
-            else alignment["final_score"]
-        )
-        warnings.append(
-            "The alignment score ({:.2f}) is higher than {:g}: the head model is "
-            "probably not aligned correctly.".format(
-                score, alignment["suspect_threshold"]
+        score = alignment["final_score"]
+        threshold = alignment["suspect_threshold"]
+        inlier_frac = alignment.get("inlier_fraction")
+        min_frac = alignment.get("min_inlier_fraction", 0.25)
+        low_inliers = inlier_frac is not None and not (inlier_frac >= min_frac)
+        if not (score <= threshold) or not low_inliers:
+            warnings.append(
+                "The alignment score ({:.2f}) is higher than {:g}: the head model is "
+                "probably not aligned correctly.".format(score, threshold)
             )
-        )
+        if low_inliers:
+            warnings.append(
+                "Only {:.0f}% of the scan fits the head model (expected at least "
+                "{:.0f}%): check the alignment and scale of the head model.".format(
+                    100 * inlier_frac, 100 * min_frac
+                )
+            )
 
     # --- size of the head
     measures = head_measurements(head[0])
@@ -765,13 +770,15 @@ def write_qc_report(
         ),
     ]
     if alignment is not None:
-        trim = alignment.get("trim", 0)
-        if trim and "final_objective" in alignment:
-            score_text = "{:.2f} (trimmed {:.0f}%; untrimmed: {:.2f}; flagged above {:g})".format(
-                alignment["final_objective"],
-                100 * trim,
-                alignment["final_score"],
-                alignment["suspect_threshold"],
+        if "inlier_fraction" in alignment and "untrimmed_score" in alignment:
+            score_text = (
+                "{:.2f} ({:.0f}% head inliers; all vertices: {:.2f}; "
+                "flagged above {:g})".format(
+                    alignment["final_score"],
+                    100 * alignment["inlier_fraction"],
+                    alignment["untrimmed_score"],
+                    alignment["suspect_threshold"],
+                )
             )
         else:
             score_text = "{:.2f} (flagged above {:g})".format(

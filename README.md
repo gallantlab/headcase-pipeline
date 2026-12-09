@@ -45,7 +45,7 @@ Note that the thresholds used by the automatic checks are heuristics: a report w
 
 The head model is aligned to the headcase by fitting it to a statistical model of head shapes. By default the alignment is started from 25 different orientations of the head model, and the orientation with the best score is used. This allows the pipeline to recover from head models that are upside down or flipped front-back, at the cost of 1-2 additional minutes. To use only the original orientation of the head model (as in previous versions of the pipeline), pass `--alignment-starts 1`.
 
-If the head model includes parts that do not belong to the head (shoulders, floating pieces), the option `--alignment-trim` makes the alignment ignore the part of the head model that fits worst. For example, `--alignment-trim 0.1` ignores 10% of the head model. This option is experimental and disabled by default.
+Vertices that fall outside the statistical head model (such as the shoulders, upper chest, or stray scanning pieces) are automatically downweighted so that extra parts captured in the scan do not pull the head out of position.
 
 ### Performing manual adjustments
 The automatic pipeline should work well in most cases. However, if it's necessary to manually tune the alignment of the head model, it's possible to specify a working directory.

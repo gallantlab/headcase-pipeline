@@ -8,7 +8,6 @@ import scipy.special
 from autograd import elementwise_grad
 from autograd.numpy import cos, sin
 from autograd.scipy.special import logsumexp
-from autograd.tracer import getval
 from sklearn.mixture import GaussianMixture
 
 from . import squash_features
@@ -52,8 +51,18 @@ def _euler_from_rot3(rmat):
     return onp.array([ph, th, ps])
 
 
-def prob(params, new_feats, the_gmm, trim=0.0):
-    """Negative mean log-likelihood of the transformed features under the GMM.
+# Background/outlier component mixed with the head GMM so vertices that the head model
+# cannot explain (shoulders, upper chest, scanning debris) smoothly transition to a
+# wide background Gaussian instead of pulling the head out of alignment.
+# OUTLIER_LOG_LIK_OFFSET (~99th percentile of head-model negative log-likelihood) sets
+# the crossover penalty; OUTLIER_SIGMA (in 50 mm squashed units = 500 mm) provides a
+# gentle centering gradient when a scan starts far from the origin.
+OUTLIER_LOG_LIK_OFFSET = 9.5
+OUTLIER_SIGMA = 10.0
+
+
+def prob(params, new_feats, the_gmm, outlier_rejection=True):
+    """Negative mean log-likelihood of the transformed features under the head mixture.
 
     Parameters
     ----------
@@ -62,10 +71,10 @@ def prob(params, new_feats, the_gmm, trim=0.0):
     new_feats : array, shape (n_points, 6)
         Squashed features (xyz + smoothed curvatures).
     the_gmm : sklearn.mixture.GaussianMixture
-    trim : float in [0, 1)
-        Fraction of the worst-fitting points that are ignored. With trim > 0 the
-        points that the model cannot explain (e.g., shoulders or scanning debris)
-        do not pull on the solution.
+    outlier_rejection : bool, optional
+        If True (default), mix the head GMM with a wide background Gaussian so
+        points far outside the head model (e.g., shoulders or scanning debris) are
+        automatically downweighted without a manual trim percentage.
     """
     rmat = rot3(params[0], params[1], params[2])
     xfm_xyz = np.dot(new_feats[:, :3], rmat) + params[3:]
@@ -75,11 +84,14 @@ def prob(params, new_feats, the_gmm, trim=0.0):
     )
     # logsumexp instead of log(sum(exp)) so that points far away from every
     # component give a large finite penalty instead of inf/nan
-    log_lik = logsumexp(log_prob + np.log(the_gmm.weights_)[None, :], axis=1)
-    if trim > 0:
-        n_keep = max(1, int(onp.ceil((1.0 - trim) * log_lik.shape[0])))
-        keep = onp.argsort(getval(log_lik))[-n_keep:]
-        log_lik = log_lik[keep]
+    head_ll = logsumexp(log_prob + np.log(the_gmm.weights_)[None, :], axis=1)
+    if outlier_rejection:
+        model_center = onp.dot(the_gmm.weights_, the_gmm.means_[:, :3])
+        dist2 = np.sum(np.square(xfm_xyz - model_center[None, :]), axis=1)
+        bg_ll = -OUTLIER_LOG_LIK_OFFSET - 0.5 * dist2 / (OUTLIER_SIGMA**2)
+        log_lik = logsumexp(np.stack([head_ll, bg_ll], axis=1), axis=1)
+    else:
+        log_lik = head_ll
     return -np.mean(log_lik)
 
 
@@ -129,10 +141,10 @@ def _load_gmm_model():
     return gmm, means, stds
 
 
-# Final scores above this value are flagged as suspicious. This is the same
-# heuristic value that was already used to flag a "wildly mis-aligned" input; it has
-# not been calibrated on a large set of scans.
+# Alignments whose posterior-weighted head score exceeds SUSPECT_SCORE or whose
+# estimated head-inlier fraction falls below MIN_INLIER_FRACTION are flagged.
 SUSPECT_SCORE = 6.0
+MIN_INLIER_FRACTION = 0.25
 
 
 def cube_rotations():
@@ -182,24 +194,34 @@ def _point_log_likelihood(feats, gmm, batch_size=10000):
     return onp.concatenate(parts) if parts else onp.empty(0)
 
 
-def _score_features(feats, gmm, trim=0.0):
-    """Return (untrimmed_score, trimmed_objective) over all points in bounded memory."""
-    log_lik = _point_log_likelihood(feats, gmm)
-    full_score = float(-onp.mean(log_lik))
-    if trim > 0:
-        n_keep = max(1, int(onp.ceil((1.0 - trim) * len(log_lik))))
-        keep_lik = onp.partition(log_lik, len(log_lik) - n_keep)[-n_keep:]
-        trimmed = float(-onp.mean(keep_lik))
+def _score_features(feats, gmm):
+    """Evaluate inlier, untrimmed, and mixture alignment scores in bounded memory."""
+    feats = onp.asarray(feats, dtype=float)
+    head_ll = _point_log_likelihood(feats, gmm)
+    untrimmed_score = float(-onp.mean(head_ll))
+    model_center = onp.dot(gmm.weights_, gmm.means_[:, :3])
+    dist2 = onp.sum((feats[:, :3] - model_center[None, :]) ** 2, axis=1)
+    bg_ll = -OUTLIER_LOG_LIK_OFFSET - 0.5 * dist2 / (OUTLIER_SIGMA**2)
+    post_head = scipy.special.expit(head_ll - bg_ll)
+    inlier_fraction = float(onp.mean(post_head))
+    inlier_weight = float(onp.sum(post_head))
+    if inlier_weight > 1e-12:
+        inlier_score = float(onp.sum(post_head * (-head_ll)) / inlier_weight)
     else:
-        trimmed = full_score
-    return full_score, trimmed
+        inlier_score = untrimmed_score
+    final_objective = float(-onp.mean(onp.logaddexp(head_ll, bg_ll)))
+    return dict(
+        final_score=inlier_score,
+        untrimmed_score=untrimmed_score,
+        inlier_fraction=inlier_fraction,
+        final_objective=final_objective,
+    )
 
 
 def align_features(
     sq_features,
     gmm,
     n_starts=25,
-    trim=0.0,
     coarse_points=1500,
     coarse_maxiter=40,
     fine_points=20000,
@@ -224,8 +246,6 @@ def align_features(
     """
     if not 1 <= n_starts <= 25:
         raise ValueError("n_starts must be between 1 and 25, got {!r}".format(n_starts))
-    if not 0.0 <= trim < 1.0:
-        raise ValueError("trim must be in [0, 1), got {!r}".format(trim))
     sq_features = onp.asarray(sq_features, dtype=float)
     n_points = len(sq_features)
     xyz, other = sq_features[:, :3], sq_features[:, 3:]
@@ -251,11 +271,11 @@ def align_features(
                 prob,
                 onp.zeros(6),
                 prob_grad,
-                args=(feats, gmm, trim),
+                args=(feats, gmm),
                 maxiter=coarse_maxiter,
                 disp=False,
             )
-            value = float(prob(params, feats, gmm, trim))
+            value = float(prob(params, feats, gmm))
             if not onp.isfinite(value):
                 value = onp.inf
             candidates.append(dict(start=name, coarse_score=value, params=params))
@@ -271,7 +291,7 @@ def align_features(
         fine_subset = onp.sort(rng.choice(n_points, fine_points, replace=False))
     feats = posed(poses[best], fine_subset)
     opt_params = scipy.optimize.fmin_bfgs(
-        prob, best_params, prob_grad, args=(feats, gmm, trim), **fmin_kwargs
+        prob, best_params, prob_grad, args=(feats, gmm), **fmin_kwargs
     )
 
     # compose starting pose and optimized transformation
@@ -285,17 +305,24 @@ def align_features(
         composed_params = onp.concatenate([_euler_from_rot3(rmat), trans])
 
     final_feats = onp.hstack([onp.dot(xyz, rmat) + trans, other])
-    final_score, final_objective = _score_features(final_feats, gmm, trim)
-    check_score = final_objective if trim > 0 else final_score
+    scores = _score_features(final_feats, gmm)
+    suspect = bool(
+        not (
+            scores["final_score"] <= SUSPECT_SCORE
+            and scores["inlier_fraction"] >= MIN_INLIER_FRACTION
+        )
+    )
     info = dict(
         n_starts=len(poses),
-        trim=float(trim),
         selected_start=pose_name,
         opt_params=[float(p) for p in composed_params],
         residual_params=[float(p) for p in opt_params],
-        final_score=final_score,
-        final_objective=final_objective,
-        suspect=bool(not check_score <= SUSPECT_SCORE),
+        final_score=scores["final_score"],
+        untrimmed_score=scores["untrimmed_score"],
+        inlier_fraction=scores["inlier_fraction"],
+        min_inlier_fraction=MIN_INLIER_FRACTION,
+        final_objective=scores["final_objective"],
+        suspect=suspect,
         suspect_threshold=SUSPECT_SCORE,
         candidates=[
             dict(
@@ -310,7 +337,7 @@ def align_features(
     return rmat, trans, info
 
 
-def fit_xfm_autograd(infile, n_starts=25, trim=0.0, return_info=False, **fmin_kwargs):
+def fit_xfm_autograd(infile, n_starts=25, return_info=False, **fmin_kwargs):
     """Align the head model in `infile` (ply) to the head model template.
 
     Parameters
@@ -320,8 +347,6 @@ def fit_xfm_autograd(infile, n_starts=25, trim=0.0, return_info=False, **fmin_kw
     n_starts : int
         Number of starting poses for the optimization (between 1 and 25). With 1,
         only the original orientation of the scan is used (original behavior).
-    trim : float in [0, 1)
-        Fraction of worst-fitting vertices ignored by the alignment.
     return_info : bool
         If True, return a dictionary with scores and the 4x4 transformation matrix
         instead of the raw optimized parameters.
@@ -338,28 +363,41 @@ def fit_xfm_autograd(infile, n_starts=25, trim=0.0, return_info=False, **fmin_kw
 
     sq_new_features = squash_features(new_features, means, stds)
 
-    init_score, _ = _score_features(sq_new_features, gmm)
+    init_score = float(-onp.mean(_point_log_likelihood(sq_new_features, gmm)))
     print("Init score:", init_score)
     if init_score > SUSPECT_SCORE:  # ~?
         print("The input looks wildly mis-aligned (this can be normal).")
 
     rmat, trans, info = align_features(
-        sq_new_features, gmm, n_starts=n_starts, trim=trim, **fmin_kwargs
+        sq_new_features, gmm, n_starts=n_starts, **fmin_kwargs
     )
     info["init_score"] = init_score
-    print("Final score:", info["final_score"])
-    if trim > 0:
-        print("Final trimmed score:", info["final_objective"])
-    if info["suspect"]:
-        shown_score = info["final_objective"] if trim > 0 else info["final_score"]
-        print(
-            "WARNING: the final alignment score ({:.2f}) is higher than {}. The head "
-            "model is probably NOT aligned correctly. Check the QC report and the "
-            "aligned model before printing the headcase.".format(
-                shown_score, SUSPECT_SCORE
-            ),
-            file=sys.stderr,
+    print(
+        "Final score: {:.3f} ({:.0f}% head inliers; all vertices: {:.3f})".format(
+            info["final_score"],
+            100 * info["inlier_fraction"],
+            info["untrimmed_score"],
         )
+    )
+    if info["suspect"]:
+        if not (info["final_score"] <= SUSPECT_SCORE):
+            print(
+                "WARNING: the final alignment score ({:.2f}) is higher than {}. The "
+                "head model is probably NOT aligned correctly. Check the QC report "
+                "and the aligned model before printing the headcase.".format(
+                    info["final_score"], SUSPECT_SCORE
+                ),
+                file=sys.stderr,
+            )
+        if not (info["inlier_fraction"] >= MIN_INLIER_FRACTION):
+            print(
+                "WARNING: only {:.0f}% of the scan fits the head model (expected at "
+                "least {:.0f}%). Check the QC report, alignment, and scale before "
+                "printing the headcase.".format(
+                    100 * info["inlier_fraction"], 100 * MIN_INLIER_FRACTION
+                ),
+                file=sys.stderr,
+            )
 
     # express the transformation in mm: new = old @ rmat_mm + trans_mm
     m, s = onp.asarray(means[:3], float), onp.asarray(stds[:3], float)

@@ -78,8 +78,9 @@ def test_report_good_fit(tmp_path):
     custom_tris = np.concatenate([qc_report.read_stl(CUSTOMIZATIONS), np.ones((1, 3, 3)) * 50])
     write_stl(tmp_path / "custom.stl", custom_tris)
     alignment = dict(
-        final_score=7.5, final_objective=2.5, trim=0.2, suspect=False,
-        suspect_threshold=6.0, n_starts=25, selected_start="identity",
+        final_score=2.5, untrimmed_score=7.5, inlier_fraction=0.66,
+        min_inlier_fraction=0.25, suspect=False, suspect_threshold=6.0, n_starts=25,
+        selected_start="identity",
         candidates=[dict(start="identity", coarse_score=2.5), dict(start="bad", coarse_score=None)],
     )
     parts = {
@@ -96,7 +97,7 @@ def test_report_good_fit(tmp_path):
     assert summary["thinnest_back_wall_mm"] > 2
     text = (tmp_path / "qc.html").read_text(encoding="utf-8")
     assert "No problems detected" in text
-    assert "trimmed 20%" in text
+    assert "66% head inliers" in text
     assert "&lt;Model &amp; co&gt;.zip" in text
     assert text.count("data:image/png;base64,") == 4  # overview, slices, wall thickness, parts
 
@@ -141,6 +142,18 @@ def test_report_flags_problems(tmp_path):
     assert "nan.stl is empty" in warnings
     assert "None (of None)" not in (tmp_path / "qc.html").read_text(encoding="utf-8")
     assert "Check before printing" in (tmp_path / "qc.html").read_text(encoding="utf-8")
+
+    # Suspect triggered solely by low head-inlier fraction reports the inlier warning
+    low_inlier_summary = qc_report.write_qc_report(
+        str(tmp_path / "low_inliers.html"), str(tmp_path / "shifted.stl"), CASE, None,
+        alignment=dict(
+            final_score=4.5, untrimmed_score=25.0, inlier_fraction=0.12,
+            min_inlier_fraction=0.25, suspect=True, suspect_threshold=6.0,
+        ),
+    )
+    low_warnings = " ".join(low_inlier_summary["warnings"])
+    assert "12% of the scan fits the head model" in low_warnings
+    assert "higher than 6" not in low_warnings
 
 
 def test_report_expand_head_model_and_low_coverage(tmp_path):

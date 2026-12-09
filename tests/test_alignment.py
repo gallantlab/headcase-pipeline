@@ -4,6 +4,7 @@ import pytest
 pytest.importorskip("autograd")
 pytest.importorskip("cortex")
 from autocase3d.fmin_autograd import (  # noqa: E402
+    MIN_INLIER_FRACTION,
     SUSPECT_SCORE,
     _load_gmm_model,
     _point_log_likelihood,
@@ -40,8 +41,11 @@ def test_cube_rotations():
 
 def test_objective_matches_sklearn(gmm, model_points):
     np.testing.assert_allclose(
-        prob(np.zeros(6), model_points, gmm), -gmm.score(model_points)
+        prob(np.zeros(6), model_points, gmm, outlier_rejection=False),
+        -gmm.score(model_points),
     )
+    # With the background mixture active, clean head points give nearly the same score
+    assert prob(np.zeros(6), model_points, gmm) <= -gmm.score(model_points)
     # batched log-likelihood matches single-batch evaluation
     np.testing.assert_allclose(
         _point_log_likelihood(model_points, gmm, batch_size=200),
@@ -58,26 +62,28 @@ def test_align_features_parameter_validation(gmm, model_points):
         align_features(model_points, gmm, n_starts=0)
     with pytest.raises(ValueError, match="n_starts"):
         align_features(model_points, gmm, n_starts=26)
-    with pytest.raises(ValueError, match="trim"):
-        align_features(model_points, gmm, trim=-0.1)
-    with pytest.raises(ValueError, match="trim"):
-        align_features(model_points, gmm, trim=1.0)
 
 
-def test_trimmed_objective_ignores_outliers(gmm, model_points):
-    outliers = model_points[:150] + [30, 30, 30, 0, 0, 0]
-    feats = np.vstack([model_points, outliers])
-    clean = prob(np.zeros(6), model_points, gmm)
-    assert prob(np.zeros(6), feats, gmm) > clean + 1
-    assert prob(np.zeros(6), feats, gmm, 0.1) <= clean
-    assert np.all(np.isfinite(prob_grad(np.zeros(6), feats, gmm, 0.1)))
+def test_automatic_outlier_rejection(gmm, model_points):
+    # Append 25% severe spatial outliers (simulating shoulders / scanning debris) to a
+    # misaligned head and verify alignment still recovers < 2 mm without manual tuning.
+    outliers = model_points[:500] + [10, -12, 8, 0, 0, 0]
+    clean_plus_outliers = np.vstack([model_points, outliers])
+    moved = _misalign(clean_plus_outliers, (0.12, -0.08, 0.1), (0.25, -0.2, 0.15))
 
-    # When trim > 0, suspect is checked against the trimmed objective so outliers
-    # do not trigger a false warning even though the untrimmed score is huge.
-    _, _, info = align_features(feats, gmm, n_starts=1, trim=0.1, maxiter=5, disp=False)
-    assert info["final_score"] > SUSPECT_SCORE
-    assert info["final_objective"] <= SUSPECT_SCORE
+    rmat, trans, info = align_features(moved, gmm, n_starts=1, disp=False)
+    assert _error_mm(model_points, moved[: len(model_points)], rmat, trans) < 2
+    assert info["untrimmed_score"] > SUSPECT_SCORE
+    assert info["final_score"] <= SUSPECT_SCORE
+    assert 0.65 < info["inlier_fraction"] < 0.85
     assert not info["suspect"]
+
+    # If the vast majority of points fail to fit the head model, suspect is raised via
+    # MIN_INLIER_FRACTION even if the few remaining inliers score below SUSPECT_SCORE.
+    mostly_outliers = np.vstack([model_points[:100], model_points[:900] + [15, 15, 15, 0, 0, 0]])
+    _, _, bad_info = align_features(mostly_outliers, gmm, n_starts=1, maxiter=5, disp=False)
+    assert bad_info["inlier_fraction"] < MIN_INLIER_FRACTION
+    assert bad_info["suspect"]
 
 
 def _misalign(points, angles, trans):
