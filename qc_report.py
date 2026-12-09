@@ -162,6 +162,37 @@ def render_view(points, normals, rgb, view, center, half_size, pixels=340):
     zbuf = np.full((pixels, pixels), -np.inf)
     image[iy, ix] = (rgb[ok] * shade[ok][:, None])[order]
     zbuf[iy, ix] = depth[ok][order]
+
+    # Fill isolated 1-2 pixel sampling pinholes (where samples missed the front
+    # surface and fell through to a far backface or background) without blurring
+    # silhouettes or step edges (which have at most 3-5 closer neighbors).
+    offsets = [(-1, -1), (-1, 0), (-1, 1), (0, -1), (0, 1), (1, -1), (1, 0), (1, 1)]
+    for _ in range(2):
+        center_z = zbuf[1:-1, 1:-1]
+        nbr_z = np.stack(
+            [
+                zbuf[1 + dy : pixels - 1 + dy, 1 + dx : pixels - 1 + dx]
+                for dy, dx in offsets
+            ]
+        )
+        nbr_img = np.stack(
+            [
+                image[1 + dy : pixels - 1 + dy, 1 + dx : pixels - 1 + dx]
+                for dy, dx in offsets
+            ]
+        )
+        closer = np.isfinite(nbr_z) & (nbr_z > center_z[None] + 5.0)
+        n_closer = closer.sum(0)
+        fill = n_closer >= 6
+        if not fill.any():
+            break
+        safe_count = np.maximum(n_closer, 1)
+        image[1:-1, 1:-1][fill] = (
+            (nbr_img * closer[..., None]).sum(0)[fill] / safe_count[fill, None]
+        )
+        zbuf[1:-1, 1:-1][fill] = (
+            np.where(closer, nbr_z, 0.0).sum(0)[fill] / safe_count[fill]
+        )
     return image, zbuf
 
 
@@ -328,14 +359,15 @@ def figure_wall(head, wall, poke, center, half_size):
 
 # Blender rotates the parts before saving them, so that they lie flat on the print bed
 # (see blender_code.py). For each part: the directions, in the coordinates of the saved
-# file, that point to the top of the head and to the face.
+# file, that point to the top of the head, to the face, and out of the carved side
+# (towards a viewer looking into the head cavity).
 PART_ORIENTATIONS = dict(
-    front=((0, 0, -1), (0, 1, 0)),
-    back=((0, 0, -1), (0, 1, 0)),
-    front_bottom=((0, 0, -1), (0, 1, 0)),
-    back_bottom=((0, 0, -1), (0, 1, 0)),
-    front_top=((0, 1, 0), (0, 0, 1)),
-    back_top=((0, -1, 0), (0, 0, -1)),
+    front=((0, 0, -1), (0, 1, 0), (0, -1, 0)),
+    back=((0, 0, -1), (0, 1, 0), (0, 1, 0)),
+    front_bottom=((0, 0, -1), (0, 1, 0), (0, -1, 0)),
+    back_bottom=((0, 0, -1), (0, 1, 0), (0, 1, 0)),
+    front_top=((0, 1, 0), (0, 0, 1), (0, -1, 0)),
+    back_top=((0, -1, 0), (0, 0, -1), (0, 1, 0)),
 )
 
 
@@ -350,24 +382,28 @@ def figure_parts(parts_tris, rng):
 
     images = []
     for name, tris in parts_tris.items():
-        points, normals = sample_surface(tris, 800000, rng)
+        points, normals = sample_surface(tris, 1200000, rng)
         low, high = points.min(0), points.max(0)
         center, extent = (low + high) / 2, high - low
-        thin = int(np.argmin(extent))
+        head_up, head_front, carved_near = PART_ORIENTATIONS.get(
+            os.path.splitext(name)[0], (None, None, None)
+        )
+        if carved_near is not None:
+            near = np.array(carved_near, dtype=float)
+            thin = int(np.argmax(np.abs(near)))
+        else:
+            thin = int(np.argmin(extent))
+            # fallback for custom part names: the cut face is usually flat
+            at_low = np.mean(points[:, thin] < low[thin] + 0.5)
+            at_high = np.mean(points[:, thin] > high[thin] - 0.5)
+            near = np.zeros(3)
+            near[thin] = -1.0 if at_low > at_high else 1.0
         others = [axis for axis in range(3) if axis != thin]
         up_axis = max(others, key=lambda axis: extent[axis])
-        # the cut face is flat: it has many more samples at one end of the thin axis
-        at_low = np.mean(points[:, thin] < low[thin] + 0.5)
-        at_high = np.mean(points[:, thin] > high[thin] - 0.5)
-        near = np.zeros(3)
-        near[thin] = -1.0 if at_low > at_high else 1.0
         up = np.zeros(3)
         up[up_axis] = 1.0
         # show the part with the top of the head up (or the face up, when looking
         # along the vertical axis of the head)
-        head_up, head_front = PART_ORIENTATIONS.get(
-            os.path.splitext(name)[0], (None, None)
-        )
         for direction in (head_up, head_front):
             if direction is not None and direction[thin] == 0:
                 up = np.array(direction, dtype=float)

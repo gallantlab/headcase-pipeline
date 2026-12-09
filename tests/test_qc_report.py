@@ -72,6 +72,25 @@ def test_signed_distance_sphere():
     )
 
 
+def test_render_view_fills_pinholes_without_bleeding_edges():
+    # A dense front patch at z = 50 with a single 1-pixel pinhole at (ix=30, iy=30),
+    # where a far backface sample at z = -50 sits.
+    xs, ys = np.meshgrid(np.linspace(-10, 10, 120), np.linspace(-10, 10, 120))
+    pts = np.column_stack([xs.ravel(), ys.ravel(), np.full(xs.size, 50.0)])
+    in_hole = (pts[:, 0] >= 0) & (pts[:, 0] < 1) & (pts[:, 1] > -1) & (pts[:, 1] <= 0)
+    pts = np.vstack([pts[~in_hole], [[0.5, -0.5, -50.0]]])
+    normals = np.tile([0.0, 0.0, 1.0], (len(pts), 1))
+    normals[-1] = [0.0, 0.0, -1.0]
+    rgb = np.tile([0.2, 0.5, 0.9], (len(pts), 1))
+    rgb[-1] = [0.0, 0.0, 0.0]
+    img, zbuf = qc_report.render_view(
+        pts, normals, rgb, "Front", center=np.zeros(3), half_size=30.0, pixels=60
+    )
+    assert zbuf[30, 30] > 40.0
+    assert img[30, 30, 2] > 0.5
+    assert not np.isfinite(zbuf[5, 5])
+
+
 def test_head_measurements():
     rng = np.random.RandomState(0)
     points, _ = qc_report.sample_surface(fake_head(), 200000, rng)

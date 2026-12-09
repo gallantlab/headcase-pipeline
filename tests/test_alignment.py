@@ -80,6 +80,13 @@ def test_single_start_small_misalignment(gmm, model_points):
     assert not info["suspect"]
     assert info["selected_start"] == "identity"
 
+    # Refinement with fine_points subsampling still aligns accurately and scores all points
+    rmat_sub, trans_sub, info_sub = align_features(
+        moved, gmm, n_starts=1, fine_points=400, disp=False
+    )
+    assert _error_mm(model_points, moved, rmat_sub, trans_sub) < 3
+    assert not info_sub["suspect"]
+
 
 def test_multi_start_recovers_flipped_head(gmm, model_points):
     # head model turned upside down

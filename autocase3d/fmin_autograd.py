@@ -4,6 +4,7 @@ import sys
 import autograd.numpy as np
 import numpy as onp
 import scipy.optimize
+import scipy.special
 from autograd import elementwise_grad
 from autograd.numpy import cos, sin
 from autograd.scipy.special import logsumexp
@@ -154,6 +155,32 @@ def _starting_poses(xyz, gmm, n_starts):
     return poses
 
 
+def _point_log_likelihood(feats, gmm, batch_size=10000):
+    """Per-point log-likelihood under the GMM, computed in batches to bound memory."""
+    feats = onp.asarray(feats, dtype=float)
+    log_weights = onp.log(gmm.weights_)[None, :]
+    parts = []
+    for start in range(0, len(feats), batch_size):
+        log_prob = _estimate_log_gaussian_prob(
+            feats[start : start + batch_size], gmm.means_, gmm.precisions_cholesky_
+        )
+        parts.append(scipy.special.logsumexp(log_prob + log_weights, axis=1))
+    return onp.concatenate(parts) if parts else onp.empty(0)
+
+
+def _score_features(feats, gmm, trim=0.0):
+    """Return (untrimmed_score, trimmed_objective) over all points in bounded memory."""
+    log_lik = _point_log_likelihood(feats, gmm)
+    full_score = float(-onp.mean(log_lik))
+    if trim > 0:
+        n_keep = max(1, int(onp.ceil((1.0 - trim) * len(log_lik))))
+        keep_lik = onp.partition(log_lik, len(log_lik) - n_keep)[-n_keep:]
+        trimmed = float(-onp.mean(keep_lik))
+    else:
+        trimmed = full_score
+    return full_score, trimmed
+
+
 def align_features(
     sq_features,
     gmm,
@@ -161,6 +188,7 @@ def align_features(
     trim=0.0,
     coarse_points=1500,
     coarse_maxiter=40,
+    fine_points=20000,
     seed=0,
     verbose=True,
     **fmin_kwargs
@@ -168,7 +196,9 @@ def align_features(
     """Find the rigid transformation that best aligns squashed features to the GMM.
 
     A coarse optimization is run from each starting pose on a random subset of the
-    points. The pose with the best score is then refined using all the points.
+    points. The pose with the best score is then refined on up to `fine_points`
+    randomly sampled vertices (bounding Autograd's memory usage on dense meshes),
+    and final scores are evaluated over all points in batches.
 
     Returns
     -------
@@ -179,8 +209,10 @@ def align_features(
         Scores and details on each starting pose.
     """
     sq_features = onp.asarray(sq_features, dtype=float)
+    n_points = len(sq_features)
     xyz, other = sq_features[:, :3], sq_features[:, 3:]
     poses = _starting_poses(xyz, gmm, n_starts)
+    rng = onp.random.RandomState(seed)
 
     def posed(pose, index=slice(None)):
         _, rmat, trans = pose
@@ -191,8 +223,6 @@ def align_features(
         best = 0
         best_params = onp.zeros(6)
     else:
-        rng = onp.random.RandomState(seed)
-        n_points = len(sq_features)
         subset = slice(None)
         if n_points > coarse_points:
             subset = onp.sort(rng.choice(n_points, coarse_points, replace=False))
@@ -218,7 +248,10 @@ def align_features(
         if verbose:
             print("Selected start:", poses[best][0])
 
-    feats = posed(poses[best])
+    fine_subset = slice(None)
+    if fine_points is not None and n_points > fine_points:
+        fine_subset = onp.sort(rng.choice(n_points, fine_points, replace=False))
+    feats = posed(poses[best], fine_subset)
     opt_params = scipy.optimize.fmin_bfgs(
         prob, best_params, prob_grad, args=(feats, gmm, trim), **fmin_kwargs
     )
@@ -230,8 +263,7 @@ def align_features(
     trans = onp.dot(trans0, rmat1) + opt_params[3:]
 
     final_feats = onp.hstack([onp.dot(xyz, rmat) + trans, other])
-    final_score = float(-gmm.score(final_feats))
-    final_objective = float(prob(onp.zeros(6), final_feats, gmm, trim))
+    final_score, final_objective = _score_features(final_feats, gmm, trim)
     check_score = final_objective if trim > 0 else final_score
     info = dict(
         n_starts=len(poses),
@@ -277,7 +309,7 @@ def fit_xfm_autograd(infile, n_starts=25, trim=0.0, return_info=False, **fmin_kw
 
     sq_new_features = squash_features(new_features, means, stds)
 
-    init_score = float(-gmm.score(sq_new_features))
+    init_score, _ = _score_features(sq_new_features, gmm)
     print("Init score:", init_score)
     if init_score > SUSPECT_SCORE:  # ~?
         print("The input looks wildly mis-aligned (this can be normal).")

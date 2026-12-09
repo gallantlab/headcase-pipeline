@@ -77,6 +77,10 @@ def meshlab_filter(ms):
     """Apply mesh filters to clean and process a 3D model using PyMeshLab."""
     import pymeshlab
 
+    # PyMeshLab >= 2023.12 renamed Percentage/AbsoluteValue to PercentageValue/PureValue
+    percentage = getattr(pymeshlab, "PercentageValue", None) or pymeshlab.Percentage
+    pure_value = getattr(pymeshlab, "PureValue", None) or pymeshlab.AbsoluteValue
+
     # "Transform: Move, Translate, Center"
     ms.apply_filter(filter_name="compute_matrix_from_translation")
     # "Transform: Rotate"
@@ -94,12 +98,12 @@ def meshlab_filter(ms):
     )
     # "Merge Close Vertices"
     ms.apply_filter(
-        filter_name="meshing_merge_close_vertices", threshold=pymeshlab.Percentage(0.5)
+        filter_name="meshing_merge_close_vertices", threshold=percentage(0.5)
     )
     # "Remove Isolated pieces (wrt Diameter)"
     ms.apply_filter(
         filter_name="meshing_remove_connected_component_by_diameter",
-        mincomponentdiag=pymeshlab.AbsoluteValue(150),
+        mincomponentdiag=pure_value(150),
         removeunref=True,
     )
     # "Remove Faces from Non Manifold Edges"
@@ -113,6 +117,8 @@ def meshlab_filter(ms):
         newfaceselected=False,
     )
     # "Surface Reconstruction: Poisson"
+    # threads=1 avoids a multithreaded marching-cubes loop-closing exit in newer
+    # PyMeshLab builds on macOS/ARM and OpenMP contention under x86_64 emulation.
     ms.apply_filter(
         filter_name="generate_surface_reconstruction_screened_poisson",
         depth=11,
@@ -120,6 +126,7 @@ def meshlab_filter(ms):
         samplespernode=1,
         # pointweight=0,
         preclean=True,
+        threads=1,
     )
     # "Vertex Attribute Transfer"
     ms.apply_filter(
@@ -128,7 +135,7 @@ def meshlab_filter(ms):
         targetmesh=0,
         geomtransfer=True,
         colortransfer=False,
-        upperbound=pymeshlab.Percentage(8.631),
+        upperbound=percentage(8.631),
     )
     return ms
 
@@ -240,6 +247,7 @@ def model_clean(infile, outfile):
             ms = meshlab_filter_pre2022(ms)
 
         ms.save_current_mesh(outfile)
+        _check_file(outfile, "Cleaned head model")
     finally:
         if path is not None:
             shutil.rmtree(path)
