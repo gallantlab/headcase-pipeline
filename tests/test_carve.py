@@ -196,3 +196,60 @@ def test_gen_case_manifold_backend(tmp_path):
         carve.split_headcase(
             carve._to_manifold(*carve.weld(icosphere(1)), "sphere"), nparts=3
         )
+
+
+@pytest.mark.parametrize("casetype", ["s32", "s64"])
+def test_smaller_head_removes_stray_front_fragments(tmp_path, casetype):
+    # On smaller heads with a slender neck, the chin/throat plus the left/right neck
+    # and front mouth customization boxes isolate a ~4 cm3 floating block under the
+    # chin (and s64.stl also carries a stray 12-triangle speck below the block).
+    # Verify that carving and splitting leave a single connected body per part.
+    import manifold3d
+
+    small_head = manifold3d.Manifold(
+        manifold3d.Mesh(
+            *map(
+                lambda a, dt: np.ascontiguousarray(a, dtype=dt),
+                carve.weld(fake_head(scale=0.88)),
+                (np.float32, np.uint32),
+            )
+        )
+    )
+    slender_neck = manifold3d.Manifold(
+        manifold3d.Mesh(
+            *map(
+                lambda a, dt: np.ascontiguousarray(a, dtype=dt),
+                carve.weld(icosphere(2) * [42, 85, 36] + [0, -80, -8]),
+                (np.float32, np.uint32),
+            )
+        )
+    )
+    combined = small_head + slender_neck
+    v_h, f_h = carve._from_manifold(combined)
+    scan_path = str(tmp_path / "small_head.stl")
+    carve.write_stl(scan_path, v_h, f_h)
+
+    casefile = stl_path("{}.stl".format(casetype))
+    carved = carve.carve_headcase(scan_path, casefile, CUSTOMIZATIONS, verbose=False)
+    assert len(carved.decompose()) == 1
+
+    for nparts in (2, 4):
+        outdir = tmp_path / "{}_{}".format(casetype, nparts)
+        outdir.mkdir()
+        paths = carve.generate_parts(
+            scan_path, casefile, str(outdir), CUSTOMIZATIONS, nparts=nparts, verbose=False
+        )
+        for name, path in paths.items():
+            pv, pf = carve.weld(carve.read_stl(path))
+            bodies = carve.split_welded_bodies(pv, pf)
+            assert len(bodies) == 1, (casetype, nparts, name, len(bodies))
+
+    # Also verify split_headcase drops small cutting-plane slivers (< 5% of part volume)
+    # while keeping large structural pieces (>= 5%).
+    main_box = manifold3d.Manifold.cube([60, 60, 60], True).translate((0, -20, 100))
+    tiny_sliver = manifold3d.Manifold.cube([8, 8, 8], True).translate((50, -20, 100))
+    parts = carve.split_headcase(
+        manifold3d.Manifold.compose([main_box, tiny_sliver]), nparts=4
+    )
+    fb_v, fb_f = parts["front_bottom"]
+    assert len(carve.split_welded_bodies(fb_v, fb_f)) == 1

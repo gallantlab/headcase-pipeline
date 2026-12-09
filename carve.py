@@ -20,6 +20,10 @@ import numpy as np
 # Gap (mm) between the cutting boxes and the planes that separate the parts
 GAP = 0.1
 
+# Disconnected fragments of a cut part smaller than this fraction of the part's
+# largest connected body are removed as stray carving/slicing artifacts.
+MIN_PART_COMPONENT_FRACTION = 0.05
+
 # For every part: center of the cutting box, and the transformation applied to the
 # part before saving it. The transformation is `new = old @ matrix.T + offset`. These
 # values reproduce what the Blender script does (rotation around the center of the
@@ -233,40 +237,111 @@ def split_welded_bodies(vertices, faces):
     Grouping by shared undirected edges (rather than shared vertices) keeps solids
     that touch only at a pinch vertex separate so they can be unioned cleanly.
     """
+    from scipy.sparse import coo_matrix
+    from scipy.sparse.csgraph import connected_components
+
     if len(faces) == 0:
         return []
+    n_faces = len(faces)
     edges = np.sort(faces[:, [0, 1, 1, 2, 2, 0]].reshape(-1, 2), axis=1)
-    _, inverse = np.unique(edges, axis=0, return_inverse=True)
-    edge_ids = inverse.ravel().reshape(len(faces), 3)
-
-    parent = list(range(len(faces)))
-
-    def find(x):
-        while parent[x] != x:
-            parent[x] = parent[parent[x]]
-            x = parent[x]
-        return x
-
-    first_face = {}
-    for f_idx, (e0, e1, e2) in enumerate(edge_ids):
-        for e in (e0, e1, e2):
-            other = first_face.get(e)
-            if other is None:
-                first_face[e] = f_idx
-            else:
-                r1, r2 = find(f_idx), find(other)
-                if r1 != r2:
-                    parent[r1] = r2
-
-    groups = {}
-    for f_idx in range(len(faces)):
-        groups.setdefault(find(f_idx), []).append(f_idx)
+    _, edge_ids = np.unique(edges, axis=0, return_inverse=True)
+    edge_ids = edge_ids.ravel()
+    face_ids = np.repeat(np.arange(n_faces), 3)
+    n_edges = int(edge_ids.max()) + 1
+    inc = coo_matrix(
+        (np.ones(len(face_ids), dtype=np.int8), (face_ids, edge_ids)),
+        shape=(n_faces, n_edges),
+    )
+    n_comp, labels = connected_components(inc @ inc.T, directed=False)
+    if n_comp == 1:
+        used, remapped = np.unique(faces, return_inverse=True)
+        return [(vertices[used], remapped.ravel().reshape(-1, 3))]
     bodies = []
-    for idxs in groups.values():
-        sub_faces = faces[idxs]
+    for label in range(n_comp):
+        sub_faces = faces[labels == label]
         used, remapped = np.unique(sub_faces, return_inverse=True)
         bodies.append((vertices[used], remapped.ravel().reshape(-1, 3)))
     return bodies
+
+
+def _mesh_volume(vertices, faces):
+    tris = vertices[faces]
+    return abs(float(np.sum(np.cross(tris[:, 0], tris[:, 1]) * tris[:, 2])) / 6.0)
+
+
+def _mesh_area(vertices, faces):
+    tris = vertices[faces]
+    cross = np.cross(tris[:, 1] - tris[:, 0], tris[:, 2] - tris[:, 0])
+    return 0.5 * float(np.linalg.norm(cross, axis=1).sum())
+
+
+def remove_stray_components(
+    vertices, faces, min_fraction=MIN_PART_COMPONENT_FRACTION
+):
+    """Drop small disconnected components from a welded mesh.
+
+    Components with zero surface area or whose enclosed volume (falling back to
+    surface area for open meshes) is smaller than `min_fraction` of the largest
+    component are removed. Returns `(new_vertices, new_faces, n_removed)`.
+    """
+    bodies = split_welded_bodies(vertices, faces)
+    if len(bodies) <= 1:
+        if len(bodies) == 1 and not (_mesh_area(*bodies[0]) > 0):
+            return np.zeros((0, 3), dtype=float), np.zeros((0, 3), dtype=int), 1
+        return vertices, faces, 0
+    areas = [_mesh_area(bv, bf) for bv, bf in bodies]
+    vols = [_mesh_volume(bv, bf) for bv, bf in bodies]
+    max_vol = max(vols)
+    metrics = vols if max_vol > 1e-6 else areas
+    max_metric = max(metrics)
+    if not (max_metric > 0):
+        return np.zeros((0, 3), dtype=float), np.zeros((0, 3), dtype=int), len(bodies)
+    kept = [
+        (bv, bf)
+        for (bv, bf), area, metric in zip(bodies, areas, metrics)
+        if area > 0 and metric >= min_fraction * max_metric
+    ]
+    n_removed = len(bodies) - len(kept)
+    if n_removed == 0:
+        return vertices, faces, 0
+    out_verts = []
+    out_faces = []
+    offset = 0
+    for bv, bf in kept:
+        out_verts.append(bv)
+        out_faces.append(bf + offset)
+        offset += len(bv)
+    return np.vstack(out_verts), np.vstack(out_faces), n_removed
+
+
+def clean_part_stl(path, min_fraction=MIN_PART_COMPONENT_FRACTION, verbose=True):
+    """Weld a part STL and drop small stray disconnected pieces in place.
+
+    Used after the Blender backend exports each part STL so detached islands (e.g.
+    under the chin on smaller heads, stray template specks, or zero-area two-triangle
+    flaps) are removed just as in the manifold backend.
+    """
+    import os
+
+    tris = read_stl(path)
+    if len(tris) == 0 or not np.all(np.isfinite(tris)):
+        return 0
+    vertices, faces = weld(tris)
+    if len(faces) == 0:
+        write_stl(path, vertices, faces)
+        return 0
+    cleaned_verts, cleaned_faces, n_removed = remove_stray_components(
+        vertices, faces, min_fraction=min_fraction
+    )
+    if n_removed > 0 or len(cleaned_faces) != len(tris):
+        write_stl(path, cleaned_verts, cleaned_faces)
+    if verbose and n_removed > 0:
+        print(
+            "Removed {} stray disconnected piece(s) from {}".format(
+                n_removed, os.path.basename(path)
+            )
+        )
+    return n_removed
 
 
 def head_manifold(scanfile, expand_head_model=0.1):
@@ -312,6 +387,20 @@ def carve_headcase(
     carved = case - removed
     if carved.is_empty():
         raise ValueError("Nothing is left of the headcase after removing the head.")
+    # Keep only the main connected headcase shell: on smaller heads or slender necks,
+    # subtracting the chin/throat and side neck cut-outs can leave a detached floating
+    # wedge under the chin (and s64.stl has a tiny stray speck below the block).
+    pieces = carved.decompose()
+    if len(pieces) > 1:
+        pieces.sort(key=lambda m: m.volume(), reverse=True)
+        dropped_cm3 = sum(m.volume() for m in pieces[1:]) / 1000
+        carved = pieces[0]
+        if verbose and dropped_cm3 >= 0.01:
+            print(
+                "Removed {} disconnected piece(s) from the headcase ({:.2f} cm3)".format(
+                    len(pieces) - 1, dropped_cm3
+                )
+            )
     if verbose:
         print(
             "Volume of the headcase: {:.0f} cm3 (block: {:.0f} cm3)".format(
@@ -319,6 +408,22 @@ def carve_headcase(
             )
         )
     return carved
+
+
+def _drop_small_components(manifold, min_fraction=MIN_PART_COMPONENT_FRACTION):
+    import manifold3d
+
+    pieces = manifold.decompose()
+    if len(pieces) <= 1:
+        return manifold
+    vols = [m.volume() for m in pieces]
+    max_vol = max(vols)
+    if max_vol <= 0:
+        return manifold
+    kept = [m for m, v in zip(pieces, vols) if v > 0 and v >= min_fraction * max_vol]
+    if len(kept) == len(pieces):
+        return manifold
+    return kept[0] if len(kept) == 1 else manifold3d.Manifold.compose(kept)
 
 
 def split_headcase(carved, nparts=4):
@@ -334,7 +439,8 @@ def split_headcase(carved, nparts=4):
     parts = {}
     for name, (center, matrix, offset) in PARTS[nparts].items():
         box = manifold3d.Manifold.cube([2 * radius] * 3, True).translate(center)
-        vertices, faces = _from_manifold(carved ^ box)
+        part = _drop_small_components(carved ^ box)
+        vertices, faces = _from_manifold(part)
         parts[name] = (vertices @ matrix.T + np.asarray(offset, dtype=float), faces)
     return parts
 
