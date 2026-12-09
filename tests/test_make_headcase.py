@@ -6,7 +6,7 @@ import zipfile
 import pytest
 
 from blender_code import blender_carve_model_template
-from conftest import fake_head, stl_path, write_stl
+from conftest import fake_head, icosphere, stl_path, write_stl
 
 
 def _format(**kwargs):
@@ -69,7 +69,9 @@ def make_headcase(tmp_path, monkeypatch):
     blender.write_text(FAKE_BLENDER.format(python=sys.executable))
     blender.chmod(blender.stat().st_mode | stat.S_IEXEC)
     monkeypatch.setenv("PATH", str(bindir) + os.pathsep + os.environ["PATH"])
-    monkeypatch.setenv("FAKE_BLENDER_PART", stl_path("default_customizations.stl"))
+    fake_part = tmp_path / "fake_part.stl"
+    write_stl(fake_part, fake_head())
+    monkeypatch.setenv("FAKE_BLENDER_PART", str(fake_part))
     return make_headcase
 
 
@@ -87,6 +89,29 @@ def test_gen_case(make_headcase, tmp_path, nparts):
     assert len(zipfile.ZipFile(out).namelist()) == nparts
     assert os.path.isfile(report)
     assert summary["warnings"] == []
+
+
+def test_gen_case_removes_stray_part_fragments(make_headcase, tmp_path, monkeypatch):
+    import carve
+    import numpy as np
+
+    # Simulate Blender exporting a main part plus a small detached stray piece (< 5%
+    # volume) and a zero-area back-to-back 2-triangle flap.
+    main = fake_head()
+    stray = icosphere(1) * 12.0 + [250.0, 0.0, 0.0]
+    flap = np.array([[[0.0, 0.0, 0.0], [2.0, 0.0, 0.0], [0.0, 2.0, 0.0]]])
+    dirty_part = tmp_path / "dirty_part.stl"
+    write_stl(dirty_part, np.concatenate([main, stray, flap, flap[:, ::-1]]))
+    monkeypatch.setenv("FAKE_BLENDER_PART", str(dirty_part))
+
+    out = str(tmp_path / "cleaned_case.zip")
+    report = str(tmp_path / "cleaned_qc.html")
+    summary = make_headcase.gen_case(_head(tmp_path), out, nparts=2, report=report)
+    assert summary["warnings"] == []
+    with zipfile.ZipFile(out) as zf:
+        zf.extract("front.stl", tmp_path)
+    pv, pf = carve.weld(carve.read_stl(tmp_path / "front.stl"))
+    assert len(carve.split_welded_bodies(pv, pf)) == 1
 
 
 def test_gen_case_fails_loudly(make_headcase, tmp_path, monkeypatch):

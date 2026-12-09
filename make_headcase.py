@@ -437,6 +437,11 @@ def gen_case(
                 "The following parts of the headcase were not generated: {}. See "
                 "the messages printed above.".format(missing)
             )
+        if backend == "blender":
+            from carve import clean_part_stl
+
+            for path in parts.values():
+                clean_part_stl(path)
         with zipfile.ZipFile(outfile, mode="w") as pkg:
             for fn, path in parts.items():
                 pkg.write(path, fn)

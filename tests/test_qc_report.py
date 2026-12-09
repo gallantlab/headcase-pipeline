@@ -124,6 +124,10 @@ def test_report_flags_problems(tmp_path):
     # a part with triangles but no surface (all degenerate) and a part with NaN vertices
     write_stl(tmp_path / "flat.stl", np.ones((2, 3, 3)))
     write_stl(tmp_path / "nan.stl", np.full((2, 3, 3), np.nan))
+    write_stl(
+        tmp_path / "two_pieces.stl",
+        np.concatenate([icosphere(1) * 20, icosphere(1) * 20 + [80, 0, 0]]),
+    )
     alignment = dict(final_score=9.0, suspect=True, suspect_threshold=6.0)
     summary = qc_report.write_qc_report(
         str(tmp_path / "qc.html"), str(tmp_path / "shifted.stl"), CASE, None,
@@ -131,6 +135,7 @@ def test_report_flags_problems(tmp_path):
             "empty.stl": str(tmp_path / "empty.stl"),
             "flat.stl": str(tmp_path / "flat.stl"),
             "nan.stl": str(tmp_path / "nan.stl"),
+            "two_pieces.stl": str(tmp_path / "two_pieces.stl"),
         },
         alignment=alignment,
     )
@@ -140,6 +145,7 @@ def test_report_flags_problems(tmp_path):
     assert "empty.stl is empty" in warnings
     assert "flat.stl is empty" in warnings
     assert "nan.stl is empty" in warnings
+    assert "two_pieces.stl consists of 2 disconnected pieces" in warnings
     assert "None (of None)" not in (tmp_path / "qc.html").read_text(encoding="utf-8")
     assert "Check before printing" in (tmp_path / "qc.html").read_text(encoding="utf-8")
 

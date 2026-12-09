@@ -683,6 +683,15 @@ def write_qc_report(
             part_rows.append((name, 0, "-"))
         else:
             parts_tris[name] = tris
+            bodies = [
+                b for b in split_bodies(tris) if triangle_normals_areas(b)[1].sum() > 0
+            ]
+            if len(bodies) > 1:
+                warnings.append(
+                    "The part {} consists of {} disconnected pieces.".format(
+                        name, len(bodies)
+                    )
+                )
             size = np.ptp(tris.reshape(-1, 3), axis=0)
             part_rows.append((name, len(tris), "{:.0f} × {:.0f} × {:.0f}".format(*size)))
 
