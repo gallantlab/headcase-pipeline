@@ -129,8 +129,8 @@ conda env create -f conda-environment.yml --name headcase
 
 The pipeline also requires
 
-- Blender 2.7.9 (**Do not use newer versions of Blender, or the pipeline won't work.**)
-- MeshLab, any version prior to 2022.02
+- Blender 2.79 (**Do not use newer versions of Blender, or the pipeline won't work.**)
+- PyMeshLab (installed via `requirements.txt`)
 
 ## Common problems
 

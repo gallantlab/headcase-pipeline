@@ -38,6 +38,20 @@ def rot_trans(xyz, rots, trans):
     return np.dot(xyz, rmat) + trans
 
 
+def _euler_from_rot3(rmat):
+    """Recover Euler angles (ph, th, ps) such that ``rot3(ph, th, ps) == rmat``."""
+    rmat = onp.asarray(rmat, dtype=float)
+    sin_th = float(onp.clip(-rmat[2, 0], -1.0, 1.0))
+    th = float(onp.arcsin(sin_th))
+    if abs(sin_th) < 1.0 - 1e-12:
+        ph = float(onp.arctan2(rmat[2, 1], rmat[2, 2]))
+        ps = float(onp.arctan2(rmat[1, 0], rmat[0, 0]))
+    else:
+        ps = 0.0
+        ph = float(onp.arctan2(-rmat[1, 2], rmat[1, 1]))
+    return onp.array([ph, th, ps])
+
+
 def prob(params, new_feats, the_gmm, trim=0.0):
     """Negative mean log-likelihood of the transformed features under the GMM.
 
@@ -208,6 +222,10 @@ def align_features(
     info : dict
         Scores and details on each starting pose.
     """
+    if not 1 <= n_starts <= 25:
+        raise ValueError("n_starts must be between 1 and 25, got {!r}".format(n_starts))
+    if not 0.0 <= trim < 1.0:
+        raise ValueError("trim must be in [0, 1), got {!r}".format(trim))
     sq_features = onp.asarray(sq_features, dtype=float)
     n_points = len(sq_features)
     xyz, other = sq_features[:, :3], sq_features[:, 3:]
@@ -224,7 +242,7 @@ def align_features(
         best_params = onp.zeros(6)
     else:
         subset = slice(None)
-        if n_points > coarse_points:
+        if coarse_points is not None and n_points > coarse_points:
             subset = onp.sort(rng.choice(n_points, coarse_points, replace=False))
         for pose in poses:
             name = pose[0]
@@ -257,10 +275,14 @@ def align_features(
     )
 
     # compose starting pose and optimized transformation
-    _, rmat0, trans0 = poses[best]
+    pose_name, rmat0, trans0 = poses[best]
     rmat1 = onp.array(rot3(opt_params[0], opt_params[1], opt_params[2]))
     rmat = onp.dot(rmat0, rmat1)
     trans = onp.dot(trans0, rmat1) + opt_params[3:]
+    if pose_name == "identity":
+        composed_params = onp.asarray(opt_params, dtype=float)
+    else:
+        composed_params = onp.concatenate([_euler_from_rot3(rmat), trans])
 
     final_feats = onp.hstack([onp.dot(xyz, rmat) + trans, other])
     final_score, final_objective = _score_features(final_feats, gmm, trim)
@@ -268,14 +290,21 @@ def align_features(
     info = dict(
         n_starts=len(poses),
         trim=float(trim),
-        selected_start=poses[best][0],
-        opt_params=[float(p) for p in opt_params],
+        selected_start=pose_name,
+        opt_params=[float(p) for p in composed_params],
+        residual_params=[float(p) for p in opt_params],
         final_score=final_score,
         final_objective=final_objective,
         suspect=bool(not check_score <= SUSPECT_SCORE),
         suspect_threshold=SUSPECT_SCORE,
         candidates=[
-            dict(start=c["start"], coarse_score=c["coarse_score"]) for c in candidates
+            dict(
+                start=c["start"],
+                coarse_score=(
+                    c["coarse_score"] if onp.isfinite(c["coarse_score"]) else None
+                ),
+            )
+            for c in candidates
         ],
     )
     return rmat, trans, info

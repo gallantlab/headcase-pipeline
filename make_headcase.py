@@ -62,13 +62,14 @@ def _find_obj(directory):
         ]
     if len(objs) == 0:
         raise FileNotFoundError("The zip file does not contain any .obj file")
-    for obj in objs:
-        if os.path.basename(obj) == "Model.obj":
-            return obj
+    model_objs = [o for o in objs if os.path.basename(o) == "Model.obj"]
+    if len(model_objs) == 1:
+        return model_objs[0]
     if len(objs) > 1:
         raise ValueError(
-            "The zip file contains more than one .obj file and none is called "
-            "Model.obj: {}".format([os.path.basename(o) for o in objs])
+            "The zip file contains more than one .obj file: {}".format(
+                [os.path.relpath(o, directory) for o in sorted(objs)]
+            )
         )
     return objs[0]
 
@@ -228,7 +229,7 @@ def model_clean(infile, outfile):
 
     path = None
     try:
-        if infile.lower().endswith("zip"):
+        if infile.lower().endswith(".zip"):
             _check_file(infile, "Input head model")
             path = mkdtemp()
             with zipfile.ZipFile(infile) as pkg:
@@ -267,7 +268,7 @@ def align_scan(infile, outfile, n_starts=25, trim=0.0, info_file=None):
         Number of starting orientations tried by the alignment (1 to 25). With 1,
         only the original orientation of the scan is used. Default is 25.
     trim : float, optional
-        Fraction (between 0 and 1) of the worst-fitting vertices that are ignored by
+        Fraction in [0, 1) of the worst-fitting vertices that are ignored by
         the alignment. Default is 0 (use all vertices).
     info_file : str, optional
         If given, store the transformation and the alignment scores in this json
@@ -355,6 +356,8 @@ def gen_case(
     >>> gen_case("02aligned.stl", "head_case.zip", casetype="s64", nparts=2)
     """
 
+    if nparts not in (2, 4):
+        raise ValueError("nparts must be 2 or 4, not {!r}".format(nparts))
     scanfile = os.path.abspath(scanfile)
     _check_file(scanfile, "Aligned head model")
     if customizations is not None:
@@ -445,6 +448,7 @@ def _make_report(report, scanfile, casefile, customizations, parts, alignment, p
             parts=parts,
             params=params,
             alignment=alignment,
+            expand_head_model=float((params or {}).get("expand_head_model", 0.0)),
         )
     except Exception as e:
         print(f"WARNING: could not generate the QC report: {e!r}", file=sys.stderr)
@@ -494,7 +498,7 @@ def pipeline(
         Number of parts, default is 4.
     workdir : str, optional
         Path to the working directory, default is None.
-    customizations : dict, optional
+    customizations : str or None, optional
         Customizations for the head case, default is `default_customizations.stl`.
     expand_head_model : float, optional
         Factor (in mm) to expand the head model by, default is 0.1.
@@ -524,6 +528,8 @@ def pipeline(
     >>> pipeline("Model.zip", "Headcase.zip", casetype="s32", nparts=4)
     """
 
+    if nparts not in (2, 4):
+        raise ValueError("nparts must be 2 or 4, not {!r}".format(nparts))
     if workdir is not None:
         working_dir = os.path.abspath(workdir)
         os.makedirs(working_dir, exist_ok=True)

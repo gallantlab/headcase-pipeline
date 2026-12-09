@@ -6,6 +6,7 @@ import zipfile
 import pytest
 
 from blender_code import blender_carve_model_template
+from conftest import fake_head, stl_path, write_stl
 
 
 def _format(**kwargs):
@@ -68,13 +69,11 @@ def make_headcase(tmp_path, monkeypatch):
     blender.write_text(FAKE_BLENDER.format(python=sys.executable))
     blender.chmod(blender.stat().st_mode | stat.S_IEXEC)
     monkeypatch.setenv("PATH", str(bindir) + os.pathsep + os.environ["PATH"])
-    monkeypatch.setenv("FAKE_BLENDER_PART", os.path.abspath("stls/default_customizations.stl"))
+    monkeypatch.setenv("FAKE_BLENDER_PART", stl_path("default_customizations.stl"))
     return make_headcase
 
 
 def _head(tmp_path):
-    from test_qc_report import fake_head, write_stl
-
     write_stl(tmp_path / "02aligned.stl", fake_head())
     return str(tmp_path / "02aligned.stl")
 
@@ -93,6 +92,8 @@ def test_gen_case(make_headcase, tmp_path, nparts):
 def test_gen_case_fails_loudly(make_headcase, tmp_path, monkeypatch):
     out = str(tmp_path / "case.zip")
     head = _head(tmp_path)
+    with pytest.raises(ValueError, match="nparts"):
+        make_headcase.gen_case(head, out, nparts=3)
     with pytest.raises(FileNotFoundError, match="Customizations file"):
         make_headcase.gen_case(head, out, customizations=str(tmp_path / "nope.stl"))
     with pytest.raises(FileNotFoundError, match="Aligned head model"):
@@ -120,5 +121,12 @@ def test_find_obj(make_headcase, tmp_path):
     assert make_headcase._find_obj(str(tmp_path)).endswith("Model.obj")
     (tmp_path / "Model.obj").unlink()
     (tmp_path / "other.obj").write_text("")
+    with pytest.raises(ValueError):
+        make_headcase._find_obj(str(tmp_path))
+    # Two Model.obj files in different subdirectories is also ambiguous
+    (tmp_path / "a").mkdir()
+    (tmp_path / "b").mkdir()
+    (tmp_path / "a" / "Model.obj").write_text("")
+    (tmp_path / "b" / "Model.obj").write_text("")
     with pytest.raises(ValueError):
         make_headcase._find_obj(str(tmp_path))

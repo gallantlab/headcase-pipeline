@@ -1,50 +1,13 @@
-import struct
-
 import numpy as np
 import pytest
+
+from conftest import fake_head, icosphere, stl_path, write_stl
 
 pytest.importorskip("matplotlib")
 import qc_report  # noqa: E402
 
-CASE = "stls/s32.stl"
-CUSTOMIZATIONS = "stls/default_customizations.stl"
-
-
-def icosphere(subdivisions=4):
-    t = (1 + 5**0.5) / 2
-    verts = np.array(
-        [(-1, t, 0), (1, t, 0), (-1, -t, 0), (1, -t, 0), (0, -1, t), (0, 1, t),
-         (0, -1, -t), (0, 1, -t), (t, 0, -1), (t, 0, 1), (-t, 0, -1), (-t, 0, 1)],
-        dtype=float,
-    )
-    faces = np.array(
-        [(0, 11, 5), (0, 5, 1), (0, 1, 7), (0, 7, 10), (0, 10, 11), (1, 5, 9),
-         (5, 11, 4), (11, 10, 2), (10, 7, 6), (7, 1, 8), (3, 9, 4), (3, 4, 2),
-         (3, 2, 6), (3, 6, 8), (3, 8, 9), (4, 9, 5), (2, 4, 11), (6, 2, 10),
-         (8, 6, 7), (9, 8, 1)]
-    )
-    tris = verts[faces]
-    for _ in range(subdivisions):
-        a, b, c = tris[:, 0], tris[:, 1], tris[:, 2]
-        ab, bc, ca = (a + b) / 2, (b + c) / 2, (c + a) / 2
-        tris = np.concatenate(
-            [np.stack(t, 1) for t in ((a, ab, ca), (ab, b, bc), (ca, bc, c), (ab, bc, ca))]
-        )
-    return tris / np.linalg.norm(tris, axis=2, keepdims=True)
-
-
-def write_stl(path, tris):
-    dtype = np.dtype([("n", "<f4", 3), ("v", "<f4", (3, 3)), ("a", "<u2")])
-    records = np.zeros(len(tris), dtype=dtype)
-    records["v"] = tris
-    with open(path, "wb") as f:
-        f.write(b"\0" * 80 + struct.pack("<I", len(tris)))
-        f.write(records.tobytes())
-
-
-def fake_head(shift_z=0.0, scale=1.0):
-    """An ellipsoid with the size of a head, where the head should be."""
-    return scale * (icosphere() * [75, 115, 95] + [0, 5, -10 + shift_z])
+CASE = stl_path("s32.stl")
+CUSTOMIZATIONS = stl_path("default_customizations.stl")
 
 
 def test_read_stl_binary_and_ascii(tmp_path):
@@ -59,6 +22,8 @@ def test_read_stl_binary_and_ascii(tmp_path):
         lines += ["endloop", "endfacet"]
     (tmp_path / "ascii.stl").write_text("\n".join(lines + ["endsolid test"]))
     np.testing.assert_allclose(qc_report.read_stl(tmp_path / "ascii.stl"), tris, atol=1e-5)
+    (tmp_path / "empty_ascii.stl").write_text("SOLID empty\nENDSOLID empty\n")
+    assert len(qc_report.read_stl(tmp_path / "empty_ascii.stl")) == 0
 
 
 def test_signed_distance_sphere():
@@ -69,6 +34,9 @@ def test_signed_distance_sphere():
     directions /= np.linalg.norm(directions, axis=1, keepdims=True)
     np.testing.assert_allclose(
         distance(radii[:, None] * directions), radii - 100, atol=1.5
+    )
+    np.testing.assert_allclose(
+        distance(radii[:, None] * directions, k=1), radii - 100, atol=1.5
     )
 
 
@@ -88,7 +56,9 @@ def test_render_view_fills_pinholes_without_bleeding_edges():
     )
     assert zbuf[30, 30] > 40.0
     assert img[30, 30, 2] > 0.5
-    assert not np.isfinite(zbuf[5, 5])
+    # Pixels immediately adjacent to the patch boundary ([20..40, 20..40]) do not bleed
+    assert not np.isfinite(zbuf[30, 19])
+    assert not np.isfinite(zbuf[19, 30])
 
 
 def test_head_measurements():
@@ -104,13 +74,21 @@ def test_head_measurements():
 
 def test_report_good_fit(tmp_path):
     write_stl(tmp_path / "head.stl", fake_head())
+    # Include a disconnected zero-area triangle in customizations to verify robustness
+    custom_tris = np.concatenate([qc_report.read_stl(CUSTOMIZATIONS), np.ones((1, 3, 3)) * 50])
+    write_stl(tmp_path / "custom.stl", custom_tris)
     alignment = dict(
-        final_score=2.5, suspect=False, suspect_threshold=6.0, n_starts=25,
-        selected_start="identity", candidates=[dict(start="identity", coarse_score=2.5)],
+        final_score=7.5, final_objective=2.5, trim=0.2, suspect=False,
+        suspect_threshold=6.0, n_starts=25, selected_start="identity",
+        candidates=[dict(start="identity", coarse_score=2.5), dict(start="bad", coarse_score=None)],
     )
+    parts = {
+        name + ".stl": str(tmp_path / "head.stl")
+        for name in qc_report.PART_ORIENTATIONS
+    }
     summary = qc_report.write_qc_report(
-        str(tmp_path / "qc.html"), str(tmp_path / "head.stl"), CASE, CUSTOMIZATIONS,
-        parts={"head.stl": str(tmp_path / "head.stl")},
+        str(tmp_path / "qc.html"), str(tmp_path / "head.stl"), CASE,
+        str(tmp_path / "custom.stl"), parts=parts,
         params={"input": "<Model & co>.zip"}, alignment=alignment,
     )
     assert summary["warnings"] == []
@@ -118,6 +96,7 @@ def test_report_good_fit(tmp_path):
     assert summary["thinnest_back_wall_mm"] > 2
     text = (tmp_path / "qc.html").read_text(encoding="utf-8")
     assert "No problems detected" in text
+    assert "trimmed 20%" in text
     assert "&lt;Model &amp; co&gt;.zip" in text
     assert text.count("data:image/png;base64,") == 4  # overview, slices, wall thickness, parts
 
@@ -129,7 +108,7 @@ def test_report_neck_is_not_flagged(tmp_path, casetype):
     # model, which must not move the bottom used by the check.
     neck = icosphere() * [45, 90, 50] + [0, -80, -5]
     write_stl(tmp_path / "head.stl", np.concatenate([fake_head(), neck]))
-    case = "stls/{}.stl".format(casetype)
+    case = stl_path("{}.stl".format(casetype))
     summary = qc_report.write_qc_report(
         str(tmp_path / "qc.html"), str(tmp_path / "head.stl"), case, CUSTOMIZATIONS
     )
@@ -141,14 +120,16 @@ def test_report_flags_problems(tmp_path):
     # head shifted 30 mm towards the back: it sticks out of the headcase
     write_stl(tmp_path / "shifted.stl", fake_head(shift_z=-30))
     write_stl(tmp_path / "empty.stl", np.zeros((0, 3, 3)))
-    # a part with triangles but no surface (all degenerate)
+    # a part with triangles but no surface (all degenerate) and a part with NaN vertices
     write_stl(tmp_path / "flat.stl", np.ones((2, 3, 3)))
+    write_stl(tmp_path / "nan.stl", np.full((2, 3, 3), np.nan))
     alignment = dict(final_score=9.0, suspect=True, suspect_threshold=6.0)
     summary = qc_report.write_qc_report(
         str(tmp_path / "qc.html"), str(tmp_path / "shifted.stl"), CASE, None,
         parts={
             "empty.stl": str(tmp_path / "empty.stl"),
             "flat.stl": str(tmp_path / "flat.stl"),
+            "nan.stl": str(tmp_path / "nan.stl"),
         },
         alignment=alignment,
     )
@@ -157,7 +138,28 @@ def test_report_flags_problems(tmp_path):
     assert "alignment score" in warnings
     assert "empty.stl is empty" in warnings
     assert "flat.stl is empty" in warnings
+    assert "nan.stl is empty" in warnings
+    assert "None (of None)" not in (tmp_path / "qc.html").read_text(encoding="utf-8")
     assert "Check before printing" in (tmp_path / "qc.html").read_text(encoding="utf-8")
+
+
+def test_report_expand_head_model_and_low_coverage(tmp_path):
+    write_stl(tmp_path / "head.stl", fake_head())
+    base = qc_report.write_qc_report(
+        str(tmp_path / "base.html"), str(tmp_path / "head.stl"), CASE, CUSTOMIZATIONS
+    )
+    # Expanding the head by 4 mm thins the back wall below MIN_WALL (2 mm)
+    thin = qc_report.write_qc_report(
+        str(tmp_path / "thin.html"), str(tmp_path / "head.stl"), CASE, CUSTOMIZATIONS,
+        expand_head_model=base["thinnest_back_wall_mm"] - 1.0,
+    )
+    assert any("very thin" in w for w in thin["warnings"])
+    # A head shifted completely outside the headcase triggers the low-coverage warning
+    write_stl(tmp_path / "outside.stl", fake_head(shift_z=400))
+    outside = qc_report.write_qc_report(
+        str(tmp_path / "out.html"), str(tmp_path / "outside.stl"), CASE, None
+    )
+    assert any("inside the headcase" in w for w in outside["warnings"])
 
 
 def test_report_flags_wrong_scale(tmp_path):

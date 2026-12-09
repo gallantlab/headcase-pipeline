@@ -58,10 +58,17 @@ def read_stl(path):
             dtype = np.dtype([("n", "<f4", 3), ("v", "<f4", (3, 3)), ("a", "<u2")])
             return np.frombuffer(data[84:], dtype=dtype)["v"].astype(float)
     number = r"([-+]?(?:\d+\.?\d*|\.\d+)(?:[eE][-+]?\d+)?)"
+    text = data.decode("ascii", "ignore")
     verts = re.findall(
-        r"vertex\s+" + r"\s+".join([number] * 3), data.decode("ascii", "ignore")
+        r"vertex\s+" + r"\s+".join([number] * 3), text, flags=re.IGNORECASE
     )
-    if len(verts) == 0 or len(verts) % 3:
+    if len(verts) == 0:
+        if re.match(r"^\s*solid\b", text, flags=re.IGNORECASE) and re.search(
+            r"\bendsolid\b", text, flags=re.IGNORECASE
+        ):
+            return np.zeros((0, 3, 3))
+        raise ValueError("Cannot read {} as an STL file".format(path))
+    if len(verts) % 3:
         raise ValueError("Cannot read {} as an STL file".format(path))
     return np.array(verts, dtype=float).reshape(-1, 3, 3)
 
@@ -78,7 +85,7 @@ def triangle_normals_areas(tris):
 def sample_surface(tris, n_samples, rng):
     """Sample points uniformly on a triangle mesh. Returns points and normals."""
     normals, areas = triangle_normals_areas(tris)
-    if areas.sum() <= 0:
+    if not (areas.sum() > 0):
         raise ValueError("The mesh has no surface")
     index = rng.choice(len(tris), n_samples, p=areas / areas.sum())
     uv = rng.random_sample((n_samples, 2))
@@ -107,6 +114,8 @@ class SignedDistance:
 
     def __call__(self, query, k=6):
         dist, index = self.tree.query(query, k=k, workers=-1)
+        if k == 1:
+            dist, index = dist[:, None], index[:, None]
         offset = query[:, None, :] - self.points[index]
         side = np.einsum("nkj,nkj->nk", offset, self.normals[index])
         # closest samples count more
@@ -225,7 +234,9 @@ def head_measurements(points):
     return best
 
 
-def analyze_fit(head_points, case_tris, customization_tris, rng):
+def analyze_fit(
+    head_points, case_tris, customization_tris, rng, expand_head_model=0.0
+):
     """Classify surface samples of the head with respect to the headcase.
 
     Returns
@@ -239,9 +250,11 @@ def analyze_fit(head_points, case_tris, customization_tris, rng):
         True for the samples in the back half of the headcase, above the neck.
     """
     case_distance = SignedDistance(case_tris, rng)
-    signed = case_distance(head_points)
+    signed = case_distance(head_points) + float(expand_head_model)
     removed = np.zeros(len(head_points), dtype=bool)
-    if customization_tris is not None:
+    if customization_tris is not None and (
+        triangle_normals_areas(customization_tris)[1].sum() > 0
+    ):
         # only the points inside the bounding box can be inside the customizations
         corners = customization_tris.reshape(-1, 3)
         inside_box = np.all(
@@ -253,6 +266,8 @@ def analyze_fit(head_points, case_tris, customization_tris, rng):
             # so each body is tested on its own.
             inside = np.zeros(inside_box.sum(), dtype=bool)
             for body in split_bodies(customization_tris):
+                if not (triangle_normals_areas(body)[1].sum() > 0):
+                    continue
                 distance = SignedDistance(body, rng, n_samples=100000)
                 inside |= distance(head_points[inside_box]) < 0
             removed[inside_box] = inside
@@ -269,19 +284,24 @@ def analyze_fit(head_points, case_tris, customization_tris, rng):
     return wall, poke, back
 
 
-def _figure_to_base64(fig):
-    import matplotlib.pyplot as plt
+def _new_figure(figsize):
+    from matplotlib.backends.backend_agg import FigureCanvasAgg
+    from matplotlib.figure import Figure
 
+    fig = Figure(figsize=figsize)
+    FigureCanvasAgg(fig)
+    return fig
+
+
+def _figure_to_base64(fig):
     buf = io.BytesIO()
     fig.savefig(buf, format="png", dpi=110, facecolor="white")
-    plt.close(fig)
     return base64.b64encode(buf.getvalue()).decode("ascii")
 
 
-def _grid(images, suptitle=None):
-    import matplotlib.pyplot as plt
-
-    fig, axes = plt.subplots(2, 3, figsize=(10.5, 7.3))
+def _grid(images):
+    fig = _new_figure((10.5, 7.3))
+    axes = fig.subplots(2, 3)
     for ax, (name, image) in zip(axes.ravel(), images.items()):
         ax.imshow(np.clip(image, 0, 1), interpolation="bilinear")
         ax.set_title(name, fontsize=11, color=INK)
@@ -378,15 +398,15 @@ def figure_parts(parts_tris, rng):
     where it was cut from the other parts (the carved side, where the head sits), and
     once from the opposite side (the outside, which touches the head coil).
     """
-    import matplotlib.pyplot as plt
-
+    if not parts_tris:
+        return _new_figure((10.5, 1.0))
     images = []
     for name, tris in parts_tris.items():
         points, normals = sample_surface(tris, 1200000, rng)
         low, high = points.min(0), points.max(0)
         center, extent = (low + high) / 2, high - low
         head_up, head_front, carved_near = PART_ORIENTATIONS.get(
-            os.path.splitext(name)[0], (None, None, None)
+            os.path.splitext(os.path.basename(name))[0], (None, None, None)
         )
         if carved_near is not None:
             near = np.array(carved_near, dtype=float)
@@ -418,9 +438,8 @@ def figure_parts(parts_tris, rng):
 
     ncols = 4 if len(images) > 4 else 2
     nrows = int(np.ceil(len(images) / ncols))
-    fig, axes = plt.subplots(
-        nrows, ncols, figsize=(10.5, 10.5 / ncols * nrows + 0.3), squeeze=False
-    )
+    fig = _new_figure((10.5, 10.5 / ncols * nrows + 0.3))
+    axes = fig.subplots(nrows, ncols, squeeze=False)
     for ax in axes.ravel():
         ax.axis("off")
     for ax, (title, image) in zip(axes.ravel(), images):
@@ -432,8 +451,6 @@ def figure_parts(parts_tris, rng):
 
 def figure_slices(head_points, case_points, custom_points, center):
     """Outlines of head, headcase and customizations on three orthogonal planes."""
-    import matplotlib.pyplot as plt
-
     planes = [
         ("Midline slice (x = 0)", 0, 0.0, 2, 1, "z (back - front)", "y (bottom - top)"),
         (
@@ -458,7 +475,8 @@ def figure_slices(head_points, case_points, custom_points, center):
     series = [("Headcase block", case_points, BLUE), ("Head model", head_points, INK)]
     if custom_points is not None:
         series.insert(1, ("Customizations (removed)", custom_points, ORANGE))
-    fig, axes = plt.subplots(1, 3, figsize=(10.5, 4.3))
+    fig = _new_figure((10.5, 4.3))
+    axes = fig.subplots(1, 3)
     for ax, (title, axis, value, a, b, xlabel, ylabel) in zip(axes, planes):
         for label, points, color in series:
             sel = np.abs(points[:, axis] - value) < 1.0
@@ -528,6 +546,7 @@ def write_qc_report(
     params=None,
     alignment=None,
     seed=0,
+    expand_head_model=0.0,
 ):
     """Write the QC report (HTML) for a headcase.
 
@@ -553,14 +572,14 @@ def write_qc_report(
     summary : dict
         Measurements and list of warnings (`summary["warnings"]`).
     """
-    import matplotlib
-
-    matplotlib.use("Agg", force=False)
-
     rng = np.random.RandomState(seed)
     head_tris = read_stl(scanfile)
     case_tris = read_stl(casefile)
     custom_tris = read_stl(customizations) if customizations else None
+    if custom_tris is not None and not (
+        triangle_normals_areas(custom_tris)[1].sum() > 0
+    ):
+        custom_tris = None
 
     head = sample_surface(head_tris, 2000000, rng)
     case = sample_surface(case_tris, 2000000, rng)
@@ -605,7 +624,13 @@ def write_qc_report(
     # computed on a subset of the samples to keep the report fast
     n_fit = 300000
     fit_points = head[0][:n_fit]
-    wall, poke, back = analyze_fit(fit_points, case_tris, custom_tris, rng)
+    wall, poke, back = analyze_fit(
+        fit_points,
+        case_tris,
+        custom_tris,
+        rng,
+        expand_head_model=expand_head_model,
+    )
     _, head_areas = triangle_normals_areas(head_tris)
     area_per_sample = head_areas.sum() / len(fit_points)
     poke_area = float(poke.sum() * area_per_sample)
@@ -643,7 +668,11 @@ def write_qc_report(
         except Exception as e:  # report unreadable parts instead of crashing
             tris = np.zeros((0, 3, 3))
             print("Cannot read {}: {}".format(path, e), file=sys.stderr)
-        if len(tris) == 0 or triangle_normals_areas(tris)[1].sum() <= 0:
+        if (
+            len(tris) == 0
+            or not np.all(np.isfinite(tris))
+            or not (triangle_normals_areas(tris)[1].sum() > 0)
+        ):
             # no triangles, or only degenerate ones
             warnings.append("The part {} is empty.".format(name))
             part_rows.append((name, 0, "-"))
@@ -703,7 +732,7 @@ def write_qc_report(
     out.append("<body><main><h1>Headcase QC report</h1>")
     out.append(
         "<p class='sub'>{} &middot; {}</p>".format(
-            esc(os.path.basename(str((params or {}).get("output", scanfile)))),
+            esc(os.path.basename(str((params or {}).get("output") or scanfile))),
             datetime.datetime.now().strftime("%Y-%m-%d %H:%M"),
         )
     )
@@ -748,15 +777,17 @@ def write_qc_report(
             score_text = "{:.2f} (flagged above {:g})".format(
                 alignment["final_score"], alignment["suspect_threshold"]
             )
-        rows += [
-            ("Alignment score (lower is better)", score_text),
-            (
-                "Alignment start",
-                "{} (of {})".format(
-                    esc(alignment.get("selected_start")), alignment.get("n_starts")
-                ),
-            ),
-        ]
+        rows.append(("Alignment score (lower is better)", score_text))
+        if alignment.get("selected_start") is not None:
+            rows.append(
+                (
+                    "Alignment start",
+                    "{} (of {})".format(
+                        esc(alignment.get("selected_start")),
+                        esc(alignment.get("n_starts")),
+                    ),
+                )
+            )
     else:
         rows.append(("Alignment score", "not available (alignment was not run)"))
     out.append("<h2>Checks</h2>" + _table(rows))
@@ -795,9 +826,11 @@ def write_qc_report(
         out.append("starting orientations</summary><table>")
         out.append("<tr><th>Start</th><th>Coarse score</th></tr>")
         for cand in alignment["candidates"]:
+            cscore = cand["coarse_score"]
+            cscore_str = "-" if cscore is None else "{:.3f}".format(cscore)
             out.append(
-                "<tr><td>{}</td><td class='num'>{:.3f}</td></tr>".format(
-                    esc(cand["start"]), cand["coarse_score"]
+                "<tr><td>{}</td><td class='num'>{}</td></tr>".format(
+                    esc(cand["start"]), cscore_str
                 )
             )
         out.append("</table></details>")
