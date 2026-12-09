@@ -4,12 +4,13 @@ import zipfile
 import numpy as np
 import pytest
 
+from conftest import fake_head, icosphere, stl_path, write_stl  # noqa: E402
+
 pytest.importorskip("manifold3d")
 import carve  # noqa: E402
-from test_qc_report import fake_head, icosphere, write_stl  # noqa: E402
 
-CASE = "stls/s32.stl"
-CUSTOMIZATIONS = "stls/default_customizations.stl"
+CASE = stl_path("s32.stl")
+CUSTOMIZATIONS = stl_path("default_customizations.stl")
 
 
 def volume(tris):
@@ -61,7 +62,7 @@ def test_weld_removes_duplicate_and_back_to_back_faces():
 
 @pytest.mark.parametrize("casetype", ["s32", "s64", "n32", "meg_ctf275"])
 def test_shipped_headcoils_are_valid_manifolds(casetype):
-    case = "stls/{}.stl".format(casetype)
+    case = stl_path("{}.stl".format(casetype))
     manifold = carve._to_manifold(*carve.weld(carve.read_stl(case)), casetype)
     assert manifold.volume() > 0
 
@@ -77,11 +78,34 @@ def test_shipped_headcoils_are_valid_manifolds(casetype):
     ],
 )
 def test_shipped_customizations_are_valid_manifolds(name):
-    bodies = carve._bodies(carve.read_stl("stls/" + name))
+    c_verts, c_faces = carve.weld(carve.read_stl(stl_path(name)))
+    bodies = carve.split_welded_bodies(c_verts, c_faces)
     assert len(bodies) >= 1
-    for body in bodies:
-        manifold = carve._to_manifold(*carve.weld(body), name)
+    for b_verts, b_faces in bodies:
+        manifold = carve._to_manifold(b_verts, b_faces, name)
         assert manifold.volume() > 0
+
+
+def test_customizations_debris_and_pinch_vertex(tmp_path):
+    # Two spheres touching at a single pinch vertex (x = 0) plus a stray degenerate
+    # triangle and a back-to-back fin pair: weld + split_welded_bodies cleans all of it.
+    s1 = icosphere(1) * 10.0 + [-10.0, 0.0, 0.0]
+    s2 = icosphere(1) * 10.0 + [10.0, 0.0, 0.0]
+    # Force exact pinch vertex at (0, 0, 0)
+    s1[np.isclose(s1[:, :, 0], 0.0, atol=1e-6)] = [0.0, 0.0, 0.0]
+    s2[np.isclose(s2[:, :, 0], 0.0, atol=1e-6)] = [0.0, 0.0, 0.0]
+    fin = np.array([[[50.0, 0.0, 0.0], [51.0, 0.0, 0.0], [50.0, 1.0, 0.0]]])
+    degen = np.ones((1, 3, 3)) * 99.0
+    dirty = np.concatenate([s1, s2, fin, fin[:, ::-1], degen])
+    c_verts, c_faces = carve.weld(dirty)
+    bodies = carve.split_welded_bodies(c_verts, c_faces)
+    assert len(bodies) == 2
+    for b_verts, b_faces in bodies:
+        assert carve._to_manifold(b_verts, b_faces, "pinch").volume() > 0
+
+    # write_stl handles empty face list cleanly
+    carve.write_stl(tmp_path / "empty.stl", np.zeros((0, 3)), [])
+    assert len(carve.read_stl(tmp_path / "empty.stl")) == 0
 
 
 def test_vertex_normals():
@@ -141,6 +165,14 @@ def test_generate_parts(tmp_path, nparts):
             axis = 1 if name == "front_top" else 2
             expected = 80.1 if name == "front_top" else 0.1
             np.testing.assert_allclose(tris[:, :, axis].min(), expected, atol=1e-3)
+        back_top = carve.read_stl(paths["back_top.stl"])
+        np.testing.assert_allclose(back_top[:, :, 1].max(), 279.9, atol=1e-3)
+        np.testing.assert_allclose(back_top[:, :, 2].min(), -199.9, atol=1e-3)
+    else:
+        front = carve.read_stl(paths["front.stl"])
+        back = carve.read_stl(paths["back.stl"])
+        np.testing.assert_allclose(front[:, :, 1].min(), -199.9, atol=1e-3)
+        np.testing.assert_allclose(back[:, :, 1].max(), 199.9, atol=1e-3)
 
 
 def test_gen_case_manifold_backend(tmp_path):
@@ -157,3 +189,10 @@ def test_gen_case_manifold_backend(tmp_path):
     assert os.path.isfile(tmp_path / "qc.html")
     with pytest.raises(ValueError, match="backend"):
         make_headcase.gen_case(str(tmp_path / "head.stl"), out, backend="other")
+    # pipeline() also fails fast on invalid backend before running model_clean
+    with pytest.raises(ValueError, match="backend"):
+        make_headcase.pipeline(str(tmp_path / "missing.zip"), out, backend="other")
+    with pytest.raises(ValueError, match="nparts"):
+        carve.split_headcase(
+            carve._to_manifold(*carve.weld(icosphere(1)), "sphere"), nparts=3
+        )

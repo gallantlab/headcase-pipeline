@@ -50,6 +50,21 @@ def _check_file(path, description):
         raise FileNotFoundError("{} not found: {}".format(description, path))
 
 
+def _check_backend(backend):
+    if backend not in BACKENDS:
+        raise ValueError(
+            "backend must be one of {}, not {!r}".format(BACKENDS, backend)
+        )
+    if backend == "manifold":
+        try:
+            import manifold3d  # noqa: F401
+        except ImportError:
+            raise RuntimeError(
+                "The `manifold` backend requires the `manifold3d` Python package "
+                "(install it with `pip install manifold3d`, or use `--backend blender`)."
+            )
+
+
 def _find_obj(directory):
     """Find the obj file of the head model in an unzipped directory."""
     objs = []
@@ -360,8 +375,7 @@ def gen_case(
 
     if nparts not in (2, 4):
         raise ValueError("nparts must be 2 or 4, not {!r}".format(nparts))
-    if backend not in BACKENDS:
-        raise ValueError("backend must be one of {}, not {!r}".format(BACKENDS, backend))
+    _check_backend(backend)
     scanfile = os.path.abspath(scanfile)
     _check_file(scanfile, "Aligned head model")
     if customizations is not None:
@@ -548,6 +562,7 @@ def pipeline(
 
     if nparts not in (2, 4):
         raise ValueError("nparts must be 2 or 4, not {!r}".format(nparts))
+    _check_backend(backend)
     if workdir is not None:
         working_dir = os.path.abspath(workdir)
         os.makedirs(working_dir, exist_ok=True)

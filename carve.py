@@ -3,8 +3,8 @@
 This module does the same operations as the Blender script in `blender_code.py`,
 using the mesh-boolean library `manifold3d`:
 
-1. the aligned head model is closed (the opening left by the scanner at the neck is
-   capped) and expanded along its normals;
+1. the aligned head model is expanded along its normals and closed (the opening left
+   by the scanner at the neck is capped);
 2. head model and customizations are subtracted from the headcase block;
 3. the result is cut with boxes into two or four parts, which are rotated so that
    they lie flat on the print bed.
@@ -51,7 +51,8 @@ def read_stl(path):
 
 def write_stl(path, vertices, faces):
     """Write a binary STL file."""
-    tris = np.asarray(vertices, dtype=float)[np.asarray(faces)]
+    faces = np.asarray(faces, dtype=np.intp).reshape(-1, 3)
+    tris = np.asarray(vertices, dtype=float)[faces]
     cross = np.cross(tris[:, 1] - tris[:, 0], tris[:, 2] - tris[:, 0])
     norm = np.linalg.norm(cross, axis=1, keepdims=True)
     dtype = np.dtype([("n", "<f4", 3), ("v", "<f4", (3, 3)), ("a", "<u2")])
@@ -67,14 +68,16 @@ def write_stl(path, vertices, faces):
 def weld(tris):
     """Merge identical vertices of a triangle soup.
 
-    Returns vertices (n, 3) and faces (m, 3). Degenerate triangles (two vertices
-    equal) and duplicate faces are removed; pairs of identical triangles with
-    opposite orientation cancel each other out.
+    Returns vertices (n, 3) and faces (m, 3). Coordinates are quantized to float32 to
+    match `manifold3d.Mesh`. Degenerate triangles (two vertices equal) and duplicate
+    faces are removed; pairs of identical triangles with opposite orientation cancel
+    each other out.
     """
-    tris = np.asarray(tris, dtype=float)
+    tris = np.asarray(tris, dtype=np.float32)
     if len(tris) == 0:
         return np.zeros((0, 3), dtype=float), np.zeros((0, 3), dtype=int)
     vertices, index = np.unique(tris.reshape(-1, 3), axis=0, return_inverse=True)
+    vertices = vertices.astype(float)
     faces = index.reshape(-1, 3)
     ok = (
         (faces[:, 0] != faces[:, 1])
@@ -150,7 +153,7 @@ def _boundary_loops(edges):
                     path.append(nxt)
                     cur = nxt
             if len(path) > 1:
-                loops.append(np.column_stack([path[:-1], path[1:]]))
+                raise ValueError("The mesh has non-manifold boundary edges.")
     return loops
 
 
@@ -195,6 +198,8 @@ def vertex_normals(vertices, faces):
 def _to_manifold(vertices, faces, description):
     import manifold3d
 
+    if len(faces) == 0:
+        raise ValueError("The {} is empty.".format(description))
     manifold = manifold3d.Manifold(
         manifold3d.Mesh(
             vert_properties=np.ascontiguousarray(vertices, dtype=np.float32),
@@ -209,7 +214,9 @@ def _to_manifold(vertices, faces, description):
         )
     if manifold.volume() <= 0:
         raise ValueError(
-            "The {} has no volume (are its faces inside out?).".format(description)
+            "The {} has non-positive volume (are its faces inside out?).".format(
+                description
+            )
         )
     return manifold
 
@@ -220,11 +227,46 @@ def _from_manifold(manifold):
     return vertices, np.asarray(mesh.tri_verts)
 
 
-def _bodies(tris):
-    """Split triangles into connected bodies (see qc_report.split_bodies)."""
-    from qc_report import split_bodies
+def split_welded_bodies(vertices, faces):
+    """Split welded (vertices, faces) into edge-connected bodies.
 
-    return split_bodies(tris)
+    Grouping by shared undirected edges (rather than shared vertices) keeps solids
+    that touch only at a pinch vertex separate so they can be unioned cleanly.
+    """
+    if len(faces) == 0:
+        return []
+    edges = np.sort(faces[:, [0, 1, 1, 2, 2, 0]].reshape(-1, 2), axis=1)
+    _, inverse = np.unique(edges, axis=0, return_inverse=True)
+    edge_ids = inverse.ravel().reshape(len(faces), 3)
+
+    parent = list(range(len(faces)))
+
+    def find(x):
+        while parent[x] != x:
+            parent[x] = parent[parent[x]]
+            x = parent[x]
+        return x
+
+    first_face = {}
+    for f_idx, (e0, e1, e2) in enumerate(edge_ids):
+        for e in (e0, e1, e2):
+            other = first_face.get(e)
+            if other is None:
+                first_face[e] = f_idx
+            else:
+                r1, r2 = find(f_idx), find(other)
+                if r1 != r2:
+                    parent[r1] = r2
+
+    groups = {}
+    for f_idx in range(len(faces)):
+        groups.setdefault(find(f_idx), []).append(f_idx)
+    bodies = []
+    for idxs in groups.values():
+        sub_faces = faces[idxs]
+        used, remapped = np.unique(sub_faces, return_inverse=True)
+        bodies.append((vertices[used], remapped.ravel().reshape(-1, 3)))
+    return bodies
 
 
 def head_manifold(scanfile, expand_head_model=0.1):
@@ -261,8 +303,11 @@ def carve_headcase(
         print("Closed {} opening(s) of the head model".format(n_holes))
     removed = head
     if customizations is not None:
-        for body in _bodies(read_stl(customizations)):
-            removed = removed + _to_manifold(*weld(body), "customizations file")
+        c_verts, c_faces = weld(read_stl(customizations))
+        if len(c_faces) == 0:
+            raise ValueError("The customizations file is empty.")
+        for b_verts, b_faces in split_welded_bodies(c_verts, c_faces):
+            removed = removed + _to_manifold(b_verts, b_faces, "customizations file")
     case = _to_manifold(*weld(read_stl(casefile)), "headcase model")
     carved = case - removed
     if carved.is_empty():
@@ -283,6 +328,8 @@ def split_headcase(carved, nparts=4):
     """
     import manifold3d
 
+    if nparts not in PARTS:
+        raise ValueError("nparts must be 2 or 4, not {!r}".format(nparts))
     radius = BOX_RADIUS[nparts]
     parts = {}
     for name, (center, matrix, offset) in PARTS[nparts].items():
