@@ -1,0 +1,32 @@
+---
+name: Tests
+
+on:
+  push:
+    branches: [master]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  tests:
+    name: Run tests
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: Install dependencies
+        # MeshLab and Blender are not installed: the tests that need them are
+        # skipped or use a stand-in
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install numpy scipy scikit-learn autograd plyfile matplotlib packaging pytest
+          python -m pip install pycortex
+      - name: Run tests
+        run: python -m pytest -v tests

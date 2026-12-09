@@ -13,8 +13,13 @@ def readstl(path, name):
     bpy.ops.import_mesh.stl(filepath=path)
     bpy.data.objects[tempname].name = name
 
-readstl('{preview}', 'preview')
-readstl('{scan}', 'scan')
+preview_file = {preview!r}
+scan_file = {scan!r}
+customizations_file = {customizations!r}
+tempdir = {tempdir!r}
+
+readstl(preview_file, 'preview')
+readstl(scan_file, 'scan')
 
 
 bpy.ops.object.select_all(action='DESELECT')
@@ -42,8 +47,8 @@ bpy.data.objects['scan'].modifiers['shrinking'].direction = 'NORMAL'
 bpy.data.objects['scan'].modifiers['shrinking'].mid_level = 0
 bpy.data.objects['scan'].modifiers['shrinking'].strength = {shrinking_factor}
 
-try:
-    readstl('{customizations}', 'customizations')
+if customizations_file:
+    readstl(customizations_file, 'customizations')
     bpy.ops.object.select_all(action='DESELECT')
     bpy.context.scene.objects.active = bpy.data.objects['scan']
     bpy.ops.object.modifier_add(type='BOOLEAN')
@@ -51,8 +56,6 @@ try:
     bpy.data.objects['scan'].modifiers['Customizations'].operation = 'UNION'
     bpy.data.objects['scan'].modifiers['Customizations'].solver = 'CARVE'
     bpy.data.objects['scan'].modifiers['Customizations'].object = bpy.data.objects['customizations']
-except:
-    pass
 
 bpy.ops.object.select_all(action='DESELECT')
 bpy.context.scene.objects.active = bpy.data.objects['preview']
@@ -81,25 +84,25 @@ radius = 99.9 if nparts == 4 else 199.9
 if nparts == 4:
     intersect_cube('front_bottom', (0, -20, 100), radius)
     bpy.ops.transform.rotate(value=3.14159265/2, axis=(-1, 0, 0))
-    bpy.ops.export_mesh.stl(filepath='{tempdir}/front_bottom.stl', use_selection=True)
+    bpy.ops.export_mesh.stl(filepath=os.path.join(tempdir, 'front_bottom.stl'), use_selection=True)
     
     intersect_cube('back_bottom', (0, -20, -100), radius)
     bpy.ops.transform.rotate(value=3.14159265/2, axis=(-1, 0, 0))
     bpy.ops.transform.translate(value=(0, 0, 200))
-    bpy.ops.export_mesh.stl(filepath='{tempdir}/back_bottom.stl', use_selection=True)
+    bpy.ops.export_mesh.stl(filepath=os.path.join(tempdir, 'back_bottom.stl'), use_selection=True)
     
     intersect_cube('front_top', (0, 180, 100), radius)
-    bpy.ops.export_mesh.stl(filepath='{tempdir}/front_top.stl', use_selection=True)
+    bpy.ops.export_mesh.stl(filepath=os.path.join(tempdir, 'front_top.stl'), use_selection=True)
     
     intersect_cube('back_top', (0, 180, -100), radius)
     bpy.ops.transform.rotate(value=3.14159265, axis=(-1, 0, 0))
-    bpy.ops.export_mesh.stl(filepath='{tempdir}/back_top.stl', use_selection=True)
+    bpy.ops.export_mesh.stl(filepath=os.path.join(tempdir, 'back_top.stl'), use_selection=True)
 else:
     intersect_cube('front', (0, 0, 200), radius)
     bpy.ops.transform.rotate(value=3.14159265/2, axis=(-1, 0, 0))
-    bpy.ops.export_mesh.stl(filepath='{tempdir}/front.stl', use_selection=True)
+    bpy.ops.export_mesh.stl(filepath=os.path.join(tempdir, 'front.stl'), use_selection=True)
     
     intersect_cube('back', (0, 0, -200), radius)
     bpy.ops.transform.rotate(value=3.14159265/2, axis=(-1, 0, 0))
-    bpy.ops.export_mesh.stl(filepath='{tempdir}/back.stl', use_selection=True)
+    bpy.ops.export_mesh.stl(filepath=os.path.join(tempdir, 'back.stl'), use_selection=True)
 """

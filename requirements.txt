@@ -1,8 +1,10 @@
 pycortex
-pymeshlab<=2022.2.post2
+pymeshlab
 plyfile
 autograd
 numpy
 scipy
 scikit-learn
 cython<3.0
+matplotlib
+packaging
