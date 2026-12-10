@@ -35,16 +35,25 @@ Once you have a good scan, send the file to an email you can access.
 2. Download the [Ultimaker Cura software](https://ultimaker.com/software/ultimaker-cura) and sign in to your account.
 3. Upload both the front and back headcase stl files. Rotate and set the front to x=70mm. Set the back to x=-70mm. The two should be touching.
 4. In the `PREPARE` page, select the correct filament type and set the following print settings:
-    - Profiles
-      - Default = 0.2
-      - Visual = 0.15
-      - Engineering = 0.1-0.15
-      - Draft = 0.2
-    - Infill = 15%
-      - Can use 5% for tests.
-    - Support = Extruder 1
-      - This indicates we're using the same filament for creation and structural support of the headcase. To use a different material, load it into Extruder 2 and select Extruder 2 here.
-    - Adhesion = select
+- Set the Profile to “Balanced/Extra Fast - 0.3 mm” (on CURA (>5.7.0)).
+- Change the following settings:
+    - QUALITY
+        - Layer Height = 0.3 mm
+    - WALLS
+        - Wall Line Count = 3
+        - Z Seam Alignment = Sharpest Corner
+        - Seam Corner Preference = Smart Hiding
+    - INFILL
+        - Infill Density = 5%
+        - Infill Pattern = Cubic
+    - SUPPORT
+        - Generate Support = True
+        - Support Structure = Tree
+        - Support Placement = Everywhere
+        - Support Z Distance = 0.7 mm
+    - BUILD PLATE ADHESION
+        - Build Plate Adhesion Type = Brim
+
 6. Download the [custom support plugin](https://marketplace.ultimaker.com/app/cura/plugins/lokster/CustomSupports) and use it to add supports to the headcase.
 7. In the `PREVIEW` page, make sure there is enough filament loaded to print the headcase.
 8. Print the headcase! This should take about 24 hours.
