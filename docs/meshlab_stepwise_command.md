@@ -8,13 +8,15 @@
 
 	![step1_res](./explanatory_ims/step1_res.png)
 
+* Not applied by the pipeline. The PyMeshLab version of this step used the default parameters (a translation of 0), so it had no effect and was removed. Centering is not needed: the scaling in step 3 is centered on the center of the bounding box, so the head model ends up within a few millimeters of the origin.
+
 * [meshlab function translate2](https://github.com/3DLIRIOUS/MeshLabXML/blob/ba2c13ba7cd785b94add9b95bf33414c7099be70/meshlabxml/transform.py#L11)
 
 2. [Transform: Rotate](https://github.com/gallantlab/caseforge-pipeline/blob/master/simple_serve.py#L11)
 
 	![step2](./explanatory_ims/step2_rotate.png)
 
-* (LG think no rotated was implemented, as angle of rotation is set to 0)
+* Not applied by the pipeline: the angle of rotation was 0, so this step had no effect and was removed.
 
 * [meshlab function rotate2](https://github.com/3DLIRIOUS/MeshLabXML/blob/ba2c13ba7cd785b94add9b95bf33414c7099be70/meshlabxml/transform.py#L85)
 
@@ -22,7 +24,7 @@
 
 	![step3](./explanatory_ims/step3_scale.png)
 
-* (LG tested 1000 should be the same as 1: meaning no scaling was implemented)
+* With "Uniform Scaling" selected, the X value is used for all three axes, so the model is scaled by 1000. This converts the model from meters (the unit of the Structure Sensor scans) to millimeters, which is the unit used by the rest of the pipeline (headcase models, thresholds of the following steps).
 
 * [meshlab function scale2](https://github.com/3DLIRIOUS/MeshLabXML/blob/ba2c13ba7cd785b94add9b95bf33414c7099be70/meshlabxml/transform.py#L223)
 
@@ -67,3 +69,5 @@
 	![step8](./explanatory_ims/step8_vertexAttributeTransfer.png)
 
 * [meshlab function vert_attr_2_meshes](https://github.com/3DLIRIOUS/MeshLabXML/blob/ba2c13ba7cd785b94add9b95bf33414c7099be70/meshlabxml/transfer.py#L120)
+
+* Not applied by the pipeline. This step snaps the vertices of the original mesh onto the Poisson surface, but the pipeline saves the Poisson reconstruction (the current mesh after step 7), so the transfer did not change the output and was removed.

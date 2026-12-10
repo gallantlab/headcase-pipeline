@@ -33,15 +33,11 @@ def _call_blender(code):
 
 def meshlab_filter(ms):
     """Apply mesh filters to clean and process a 3D model using PyMeshLab."""
-    # "Transform: Move, Translate, Center"
-    ms.apply_filter(filter_name="compute_matrix_from_translation")
-    # "Transform: Rotate"
-    ms.apply_filter(
-        filter_name="compute_matrix_from_rotation",
-        rotaxis="Z axis",
-        rotcenter="barycenter",
-        angle=0,
-    )
+    # "Transform: Scale": convert from meters to millimeters. The scaling is
+    # uniform (the X value is used for all axes) and centered on the center of
+    # the bounding box ("barycenter" in MeshLab). That point keeps its original
+    # coordinates, which are in meters, so after scaling the head model is
+    # centered within a few millimeters of the origin.
     ms.apply_filter(
         filter_name="compute_matrix_from_scaling_or_normalization",
         axisx=1000,
@@ -77,29 +73,14 @@ def meshlab_filter(ms):
         # pointweight=0,
         preclean=True,
     )
-    # "Vertex Attribute Transfer"
-    ms.apply_filter(
-        filter_name="transfer_attributes_per_vertex",
-        sourcemesh=1,
-        targetmesh=0,
-        geomtransfer=True,
-        colortransfer=False,
-        upperbound=pymeshlab.Percentage(8.631),
-    )
+    # The Poisson reconstruction is now the current mesh, which is the one saved
+    # by model_clean.
     return ms
 
 
 def meshlab_filter_pre2022(ms):
     """Apply mesh filters to clean and process a 3D model using PyMeshLab (pre-2022)."""
-    # "Transform: Move, Translate, Center"
-    ms.apply_filter(filter_name="transform_translate_center_set_origin")
-    # "Transform: Rotate"
-    ms.apply_filter(
-        filter_name="transform_rotate",
-        rotaxis="Z axis",
-        rotcenter="barycenter",
-        angle=0,
-    )
+    # "Transform: Scale": convert from meters to millimeters (see meshlab_filter)
     ms.apply_filter(
         filter_name="transform_scale_normalize",
         axisx=1000,
@@ -131,15 +112,8 @@ def meshlab_filter_pre2022(ms):
         # pointweight=0,
         preclean=True,
     )
-    # "Vertex Attribute Transfer"
-    ms.apply_filter(
-        filter_name="vertex_attribute_transfer",
-        sourcemesh=1,
-        targetmesh=0,
-        geomtransfer=True,
-        colortransfer=False,
-        upperbound=8.631,
-    )
+    # The Poisson reconstruction is now the current mesh, which is the one saved
+    # by model_clean.
     return ms
 
 
