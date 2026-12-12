@@ -11,8 +11,10 @@ top of the head, z points towards the face.
 
 import base64
 import datetime
+import gzip
 import html
 import io
+import json
 import os
 import re
 import sys
@@ -36,6 +38,11 @@ BOTTOM_MARGIN = 40.0  # mm, ignore this much above the bottom (the neck exits th
 # Plausible ranges for an adult head measured with swim cap (mm). Values outside
 # these ranges usually mean that the scan has the wrong scale or was badly cropped.
 PLAUSIBLE = dict(circumference=(480, 660), breadth=(125, 185), length=(160, 230))
+# Interactive 3D views: the models are simplified to at most this many triangles,
+# to keep the size of the report small (about 1 MB per 100,000 triangles).
+VIEWER_TRIANGLES = dict(
+    head=60000, head_with_parts=20000, case=15000, customizations=5000, part=25000
+)
 
 # name -> (image right, image up, towards the viewer)
 VIEWS = {
@@ -140,6 +147,318 @@ def split_bodies(tris):
     _, labels = connected_components(graph, directed=False)
     tri_labels = labels[index[:, 0]]
     return [tris[tri_labels == label] for label in np.unique(tri_labels)]
+
+
+def index_mesh(tris):
+    """Shared vertices (m, 3) and faces (n, 3) of triangles (n, 3, 3).
+
+    Triangles with non-finite coordinates or with repeated vertices are dropped.
+    """
+    tris = np.asarray(tris, dtype=float).reshape(-1, 3, 3)
+    tris = tris[np.all(np.isfinite(tris.reshape(len(tris), 9)), axis=1)]
+    if len(tris) == 0:
+        return np.zeros((0, 3)), np.zeros((0, 3), dtype=np.int64)
+    verts, inverse = np.unique(
+        tris.reshape(-1, 3).round(4), axis=0, return_inverse=True
+    )
+    faces = inverse.reshape(-1, 3)
+    distinct = (
+        (faces[:, 0] != faces[:, 1])
+        & (faces[:, 1] != faces[:, 2])
+        & (faces[:, 0] != faces[:, 2])
+    )
+    return verts, faces[distinct]
+
+
+def _vertex_sums(faces, values, n_vertices):
+    """Sum over the faces around each vertex of per-face values (n, k)."""
+    out = np.zeros((n_vertices, values.shape[1]))
+    for corner in range(3):
+        for j in range(values.shape[1]):
+            out[:, j] += np.bincount(faces[:, corner], values[:, j], n_vertices)
+    return out
+
+
+def decimate(tris, max_triangles):
+    """Simplify a triangle mesh (n, 3, 3) to at most `max_triangles` triangles.
+
+    Uses topology-preserving quadric error metric (QEM) batch edge collapse
+    (Garland & Heckbert, 1997): edges are ranked by the squared distance of their
+    optimal collapse position to the planes of the adjacent triangles, and batches
+    of independent low-error edges that keep manifold topology and face orientation
+    are collapsed together. Sharp CAD edges and cutout rims stay crisp and closed.
+
+    Returns vertices (m, 3) and faces (k, 3).
+    """
+    verts, faces = index_mesh(tris)
+    if len(faces) <= max_triangles:
+        return verts, faces
+
+    verts = verts.astype(np.float64, copy=True)
+    faces = faces.astype(np.int64, copy=True)
+    n_verts = len(verts)
+
+    # Unweighted plane quadrics (squared distance in mm^2 to each face plane) so
+    # small cutout faces carry equal plane weight to large CAD walls.
+    corners = verts[faces]
+    normals, areas = triangle_normals_areas(corners)
+    plane = np.concatenate(
+        [normals, -(normals * corners[:, 0]).sum(1, keepdims=True)], axis=1
+    )
+    upper = np.triu_indices(4)
+    valid = np.where(areas > 1e-10, 1.0, 0.0)
+    face_quadrics = valid[:, None] * plane[:, upper[0]] * plane[:, upper[1]]
+    quadrics = _vertex_sums(faces, face_quadrics, n_verts)
+
+    # Perpendicular wall quadrics along open boundary edges to preserve boundaries
+    e_raw = np.concatenate(
+        [faces[:, [0, 1]], faces[:, [1, 2]], faces[:, [2, 0]]], axis=0
+    )
+    e_face = np.tile(np.arange(len(faces)), 3)
+    e_key = np.minimum(e_raw[:, 0], e_raw[:, 1]) * n_verts + np.maximum(
+        e_raw[:, 0], e_raw[:, 1]
+    )
+    _, first_idx, counts = np.unique(e_key, return_index=True, return_counts=True)
+    bnd = counts == 1
+    if np.any(bnd):
+        bi = first_idx[bnd]
+        bu, bv = e_raw[bi, 0], e_raw[bi, 1]
+        bn = np.cross(normals[e_face[bi]], verts[bv] - verts[bu])
+        blen = np.linalg.norm(bn, axis=1, keepdims=True)
+        ok = blen[:, 0] > 1e-12
+        if np.any(ok):
+            bu, bv = bu[ok], bv[ok]
+            bn = bn[ok] / blen[ok]
+            bp = np.concatenate([bn, -(bn * verts[bu]).sum(1, keepdims=True)], axis=1)
+            bq = 10.0 * bp[:, upper[0]] * bp[:, upper[1]]
+            for j in range(10):
+                quadrics[:, j] += np.bincount(bu, bq[:, j], n_verts)
+                quadrics[:, j] += np.bincount(bv, bq[:, j], n_verts)
+
+    for _ in range(100):
+        n_faces = len(faces)
+        if n_faces <= max_triangles:
+            break
+
+        if n_verts > max(n_faces, 1000):
+            used, remapped = np.unique(faces, return_inverse=True)
+            if len(used) < 0.75 * n_verts:
+                verts = verts[used]
+                quadrics = quadrics[used]
+                faces = remapped.reshape(-1, 3)
+                n_verts = len(verts)
+
+        # Unique undirected edges via packed 1D keys
+        e0 = np.concatenate([faces[:, 0], faces[:, 1], faces[:, 2]])
+        e1 = np.concatenate([faces[:, 1], faces[:, 2], faces[:, 0]])
+        lo = np.minimum(e0, e1)
+        hi = np.maximum(e0, e1)
+        keys, e_counts = np.unique(lo * n_verts + hi, return_counts=True)
+        u = keys // n_verts
+        v = keys - u * n_verts
+
+        # Optimal collapse point x* solving A x = -b (3x3 symmetric Cramer's rule)
+        q_sum = quadrics[u] + quadrics[v]
+        a00, a01, a02, b0 = q_sum[:, 0], q_sum[:, 1], q_sum[:, 2], q_sum[:, 3]
+        a11, a12, b1 = q_sum[:, 4], q_sum[:, 5], q_sum[:, 6]
+        a22, b2, c = q_sum[:, 7], q_sum[:, 8], q_sum[:, 9]
+
+        c00 = a11 * a22 - a12 * a12
+        c01 = a02 * a12 - a01 * a22
+        c02 = a01 * a12 - a02 * a11
+        c11 = a00 * a22 - a02 * a02
+        c12 = a01 * a02 - a00 * a12
+        c22 = a00 * a11 - a01 * a01
+        det = a00 * c00 + a01 * c01 + a02 * c02
+
+        trace = a00 + a11 + a22
+        good_det = np.abs(det) > 1e-6 * np.maximum(trace**3, 1e-30)
+        safe_det = np.where(good_det, det, 1.0)
+        x_opt = np.stack(
+            [
+                -(c00 * b0 + c01 * b1 + c02 * b2) / safe_det,
+                -(c01 * b0 + c11 * b1 + c12 * b2) / safe_det,
+                -(c02 * b0 + c12 * b1 + c22 * b2) / safe_det,
+            ],
+            axis=1,
+        )
+
+        vu, vv = verts[u], verts[v]
+        vm = 0.5 * (vu + vv)
+        edge_len_sq = np.sum((vv - vu) ** 2, axis=1)
+        too_far = np.sum((x_opt - vm) ** 2, axis=1) > np.maximum(edge_len_sq, 1e-12)
+        use_opt = good_det & ~too_far
+
+        def _eval_q(p):
+            px, py, pz = p[:, 0], p[:, 1], p[:, 2]
+            return (
+                a00 * px * px
+                + a11 * py * py
+                + a22 * pz * pz
+                + 2.0 * (a01 * px * py + a02 * px * pz + a12 * py * pz)
+                + 2.0 * (b0 * px + b1 * py + b2 * pz)
+                + c
+            )
+
+        all_err = np.stack(
+            [
+                np.where(use_opt, _eval_q(x_opt), np.inf),
+                _eval_q(vm),
+                _eval_q(vu),
+                _eval_q(vv),
+            ],
+            axis=1,
+        )
+        best_choice = np.argmin(all_err, axis=1)
+        best_cost = np.maximum(all_err[np.arange(len(u)), best_choice], 0.0)
+        best_pos = np.where(
+            (best_choice == 0)[:, None],
+            x_opt,
+            np.where(
+                (best_choice == 1)[:, None],
+                vm,
+                np.where((best_choice == 2)[:, None], vu, vv),
+            ),
+        )
+        # Tiny length tie-breaker collapses shorter edges first on flat regions
+        score = np.where(e_counts > 2, np.inf, best_cost + 1e-8 * edge_len_sq)
+
+        target_collapses = max(1, (n_faces - max_triangles + 1) // 2)
+        max_try = min(len(score), max(target_collapses * 3, 2000))
+        if max_try < len(score):
+            cand = np.argpartition(score, max_try - 1)[:max_try]
+            cand = cand[np.argsort(score[cand])]
+        else:
+            cand = np.argsort(score)
+
+        # Vertex -> incident faces CSR index
+        f_verts = faces.reshape(-1)
+        f_ids = np.repeat(np.arange(n_faces, dtype=np.int64), 3)
+        v_order = np.argsort(f_verts, kind="mergesort")
+        v_sorted = f_verts[v_order]
+        f_sorted = f_ids[v_order].tolist()
+        counts_v = np.bincount(v_sorted, minlength=n_verts)
+        v_ends = np.cumsum(counts_v).tolist()
+        v_starts = [0] + v_ends[:-1]
+
+        fc = verts[faces]
+        fn_raw = np.cross(fc[:, 1] - fc[:, 0], fc[:, 2] - fc[:, 0])
+        fn_len = np.linalg.norm(fn_raw, axis=1)
+        fn_unit = np.divide(
+            fn_raw,
+            fn_len[:, None],
+            out=np.zeros_like(fn_raw),
+            where=fn_len[:, None] > 1e-12,
+        )
+
+        bnd_edge_mask = e_counts != 2
+        is_bnd_vert = np.zeros(n_verts, dtype=bool)
+        if np.any(bnd_edge_mask):
+            is_bnd_vert[u[bnd_edge_mask]] = True
+            is_bnd_vert[v[bnd_edge_mask]] = True
+
+        faces_list = faces.tolist()
+        verts_list = verts.tolist()
+        fn_list = fn_unit.tolist()
+        fn_ok = (fn_len > 1e-12).tolist()
+        bnd_v_list = is_bnd_vert.tolist()
+        locked = [False] * n_verts
+
+        selected_u, selected_v, selected_pos = [], [], []
+        for a, b, (px, py, pz), ec in zip(
+            u[cand].tolist(),
+            v[cand].tolist(),
+            best_pos[cand].tolist(),
+            e_counts[cand].tolist(),
+        ):
+            if len(selected_u) >= target_collapses or ec > 2:
+                break
+            if locked[a] or locked[b]:
+                continue
+            if ec == 2 and bnd_v_list[a] and bnd_v_list[b]:
+                continue
+
+            fa = f_sorted[v_starts[a] : v_ends[a]]
+            fb = f_sorted[v_starts[b] : v_ends[b]]
+
+            # Link condition prevents creating non-manifold edges or pinching handles
+            na = set()
+            for fi in fa:
+                t0, t1, t2 = faces_list[fi]
+                na.add(t0)
+                na.add(t1)
+                na.add(t2)
+            na.discard(a)
+            na.discard(b)
+            nb = set()
+            for fi in fb:
+                t0, t1, t2 = faces_list[fi]
+                nb.add(t0)
+                nb.add(t1)
+                nb.add(t2)
+            nb.discard(a)
+            nb.discard(b)
+            if len(na & nb) != ec:
+                continue
+
+            # Reject collapses that flip or severely fold any surviving incident face
+            bad = False
+            for src, flist, other in ((a, fa, b), (b, fb, a)):
+                for fi in flist:
+                    t0, t1, t2 = faces_list[fi]
+                    if t0 == other or t1 == other or t2 == other or not fn_ok[fi]:
+                        continue
+                    p0 = (px, py, pz) if t0 == src else verts_list[t0]
+                    p1 = (px, py, pz) if t1 == src else verts_list[t1]
+                    p2 = (px, py, pz) if t2 == src else verts_list[t2]
+                    ux, uy, uz = p1[0] - p0[0], p1[1] - p0[1], p1[2] - p0[2]
+                    vx_, vy_, vz_ = p2[0] - p0[0], p2[1] - p0[1], p2[2] - p0[2]
+                    nx = uy * vz_ - uz * vy_
+                    ny = uz * vx_ - ux * vz_
+                    nz = ux * vy_ - uy * vx_
+                    n2 = nx * nx + ny * ny + nz * nz
+                    if n2 <= 1e-24:
+                        bad = True
+                        break
+                    ox, oy, oz = fn_list[fi]
+                    dot = nx * ox + ny * oy + nz * oz
+                    if dot <= 0.0 or dot * dot <= 0.04 * n2:
+                        bad = True
+                        break
+                if bad:
+                    break
+            if bad:
+                continue
+
+            locked[a] = True
+            locked[b] = True
+            for wv in na:
+                locked[wv] = True
+            for wv in nb:
+                locked[wv] = True
+            selected_u.append(a)
+            selected_v.append(b)
+            selected_pos.append((px, py, pz))
+
+        if not selected_u:
+            break
+
+        su = np.array(selected_u, dtype=np.int64)
+        sv = np.array(selected_v, dtype=np.int64)
+        verts[su] = np.array(selected_pos, dtype=np.float64)
+        quadrics[su] += quadrics[sv]
+        remap = np.arange(n_verts, dtype=np.int64)
+        remap[sv] = su
+        faces = remap[faces]
+        keep = (
+            (faces[:, 0] != faces[:, 1])
+            & (faces[:, 1] != faces[:, 2])
+            & (faces[:, 0] != faces[:, 2])
+        )
+        faces = faces[keep]
+
+    used, new_faces = np.unique(faces, return_inverse=True)
+    return verts[used], new_faces.reshape(-1, 3)
 
 
 def _hex_to_rgb(color):
@@ -334,6 +653,17 @@ def figure_overview(head, case, center, half_size):
     return fig
 
 
+def wall_colors(wall, poke):
+    """RGB colors (n, 3) showing the wall thickness around samples of the head."""
+    from matplotlib.colors import LinearSegmentedColormap, Normalize
+
+    cmap = LinearSegmentedColormap.from_list("wall", SEQUENTIAL)
+    rgb = cmap(Normalize(0, MAX_WALL_SHOWN)(np.nan_to_num(wall)))[:, :3]
+    rgb[np.isnan(wall)] = _hex_to_rgb(GRAY)
+    rgb[poke] = _hex_to_rgb(CRITICAL)
+    return rgb
+
+
 def figure_wall(head, wall, poke, center, half_size):
     """Head model colored by the thickness of the headcase wall around it."""
     from matplotlib.cm import ScalarMappable
@@ -342,9 +672,7 @@ def figure_wall(head, wall, poke, center, half_size):
 
     cmap = LinearSegmentedColormap.from_list("wall", SEQUENTIAL)
     norm = Normalize(0, MAX_WALL_SHOWN)
-    rgb = cmap(norm(np.nan_to_num(wall)))[:, :3]
-    rgb[np.isnan(wall)] = _hex_to_rgb(GRAY)
-    rgb[poke] = _hex_to_rgb(CRITICAL)
+    rgb = wall_colors(wall, poke)
     images = {
         view: render_view(head[0], head[1], rgb, view, center, half_size)[0]
         for view in VIEWS
@@ -389,6 +717,118 @@ PART_ORIENTATIONS = dict(
     front_top=((0, 1, 0), (0, 0, 1), (0, -1, 0)),
     back_top=((0, -1, 0), (0, 0, -1), (0, 1, 0)),
 )
+# The cubes that cut the parts out of the headcase block, and the extra translation
+# applied to each part after rotating it around the cube center (see blender_code.py).
+# Each entry is (cube_center, half_size, translation), in headcase coordinates.
+PART_CUBES = dict(
+    front=((0, 0, 200), 199.9, (0, 0, 0)),
+    back=((0, 0, -200), 199.9, (0, 0, 0)),
+    front_bottom=((0, -20, 100), 99.9, (0, 0, 0)),
+    back_bottom=((0, -20, -100), 99.9, (0, 0, 200)),
+    front_top=((0, 180, 100), 99.9, (0, 0, 0)),
+    back_top=((0, 180, -100), 99.9, (0, 0, 0)),
+)
+# A different color for every part in the 3D view of the assembled parts
+PART_COLORS = dict(
+    front=BLUE,
+    back="#0aa39a",
+    front_bottom=BLUE,
+    back_bottom="#0aa39a",
+    front_top="#8d5bd6",
+    back_top="#f2a20c",
+)
+
+
+def place_part(name, points=None, case_bounds=None):
+    """Exact rigid transform that puts a part back where it was cut from the headcase.
+
+    In ``blender_code.py``, each part is cut with a cube centered at ``c``
+    (`PART_CUBES`), rotated around ``c`` (`PART_ORIENTATIONS`), and optionally
+    translated by ``shift``. This returns the exact inverse transform.
+
+    Parameters
+    ----------
+    name : str
+        Name of the part file (for example ``front.stl``).
+    points : array (n, 3) or None
+        Optional vertices or surface samples of the part, in the coordinates of
+        the part file. When given, they are checked to lie inside the part's
+        cutting cube (and inside `case_bounds`, if given).
+    case_bounds : tuple of (low, high) or None
+        Optional bounding box ``(min_xyz, max_xyz)`` of the headcase block, used
+        with `points` to reject parts that do not match this headcase.
+
+    Returns
+    -------
+    (rotation, translation), such that ``points @ rotation.T + translation`` are the
+    points in the coordinates of the headcase, or None if the part is unknown or
+    fails the bounds check.
+    """
+    key = os.path.splitext(os.path.basename(name))[0]
+    if key not in PART_ORIENTATIONS or key not in PART_CUBES:
+        return None
+    head_up, head_front, _ = PART_ORIENTATIONS[key]
+    up, front = np.array(head_up, dtype=float), np.array(head_front, dtype=float)
+    # the columns are the directions of x, y, z of the headcase in the part file
+    rotation = np.column_stack([np.cross(up, front), up, front]).T
+    cube_center, half, shift = PART_CUBES[key]
+    cube_center = np.array(cube_center, dtype=float)
+    shift = np.array(shift, dtype=float)
+    # Blender: saved = (original - c) @ rotation + c + shift
+    # Inverse: original = (saved - c - shift) @ rotation.T + c
+    translation = cube_center - (cube_center + shift) @ rotation.T
+    if points is not None:
+        pts = np.asarray(points, dtype=float).reshape(-1, 3)
+        pts = pts[np.all(np.isfinite(pts), axis=1)]
+        if len(pts) == 0:
+            return None
+        placed = pts @ rotation.T + translation
+        tol = 1.0  # mm
+        in_cube = np.all(np.abs(placed - cube_center) <= half + tol, axis=1)
+        if np.mean(in_cube) < 0.99:
+            return None
+        if case_bounds is not None:
+            low = np.asarray(case_bounds[0], dtype=float)
+            high = np.asarray(case_bounds[1], dtype=float)
+            in_case = np.all((placed >= low - tol) & (placed <= high + tol), axis=1)
+            if np.mean(in_case) < 0.99:
+                return None
+    return rotation, translation
+
+
+def part_view(name, points):
+    """How to look at a part: from its carved side, with the top of the head up.
+
+    Returns the center and extent of the part (from surface samples `points`), the
+    direction that is shown up, and the direction that points out of the carved
+    side (towards the viewer). The part is seen along its thinnest dimension.
+    """
+    low, high = points.min(0), points.max(0)
+    center, extent = (low + high) / 2, high - low
+    head_up, head_front, carved_near = PART_ORIENTATIONS.get(
+        os.path.splitext(os.path.basename(name))[0], (None, None, None)
+    )
+    if carved_near is not None:
+        near = np.array(carved_near, dtype=float)
+        thin = int(np.argmax(np.abs(near)))
+    else:
+        thin = int(np.argmin(extent))
+        # fallback for custom part names: the cut face is usually flat
+        at_low = np.mean(points[:, thin] < low[thin] + 0.5)
+        at_high = np.mean(points[:, thin] > high[thin] - 0.5)
+        near = np.zeros(3)
+        near[thin] = -1.0 if at_low > at_high else 1.0
+    others = [axis for axis in range(3) if axis != thin]
+    up_axis = max(others, key=lambda axis: extent[axis])
+    up = np.zeros(3)
+    up[up_axis] = 1.0
+    # show the part with the top of the head up (or the face up, when looking
+    # along the vertical axis of the head)
+    for direction in (head_up, head_front):
+        if direction is not None and direction[thin] == 0:
+            up = np.array(direction, dtype=float)
+            break
+    return center, extent, up, near
 
 
 def figure_parts(parts_tris, rng):
@@ -403,31 +843,7 @@ def figure_parts(parts_tris, rng):
     images = []
     for name, tris in parts_tris.items():
         points, normals = sample_surface(tris, 1200000, rng)
-        low, high = points.min(0), points.max(0)
-        center, extent = (low + high) / 2, high - low
-        head_up, head_front, carved_near = PART_ORIENTATIONS.get(
-            os.path.splitext(os.path.basename(name))[0], (None, None, None)
-        )
-        if carved_near is not None:
-            near = np.array(carved_near, dtype=float)
-            thin = int(np.argmax(np.abs(near)))
-        else:
-            thin = int(np.argmin(extent))
-            # fallback for custom part names: the cut face is usually flat
-            at_low = np.mean(points[:, thin] < low[thin] + 0.5)
-            at_high = np.mean(points[:, thin] > high[thin] - 0.5)
-            near = np.zeros(3)
-            near[thin] = -1.0 if at_low > at_high else 1.0
-        others = [axis for axis in range(3) if axis != thin]
-        up_axis = max(others, key=lambda axis: extent[axis])
-        up = np.zeros(3)
-        up[up_axis] = 1.0
-        # show the part with the top of the head up (or the face up, when looking
-        # along the vertical axis of the head)
-        for direction in (head_up, head_front):
-            if direction is not None and direction[thin] == 0:
-                up = np.array(direction, dtype=float)
-                break
+        center, extent, up, near = part_view(name, points)
         rgb = np.tile(_hex_to_rgb(BLUE), (len(points), 1))
         for label, direction in (("carved side", near), ("outside", -near)):
             view = (np.cross(up, direction), up, direction)
@@ -504,6 +920,631 @@ def figure_slices(head_points, case_points, custom_points, center):
     return fig
 
 
+def encode_mesh(verts, faces, colors=None):
+    """Compact form of a mesh for the interactive 3D views (decoded by VIEWER_JS).
+
+    The faces are stored as differences between consecutive vertex indices (int32),
+    the vertices as 16-bit integers on a grid spanning the mesh (steps of less than
+    0.01 mm for a headcase), the optional colors (n, 3), between 0 and 1, as 8-bit
+    RGB. Everything is gzip-compressed and base64-encoded.
+    """
+    verts = np.asarray(verts, dtype=float).reshape(-1, 3)
+    faces = np.asarray(faces, dtype=np.int64).reshape(-1, 3)
+    low = verts.min(0) if len(verts) else np.zeros(3)
+    span = verts.max(0) - low if len(verts) else np.zeros(3)
+    scale = np.maximum(span, 1e-6) / 65535.0
+    grid = np.round((verts - low) / scale).astype("<u2")
+    delta = np.diff(faces.reshape(-1), prepend=0).astype("<i4")
+    chunks = [delta.tobytes(), grid.tobytes()]
+    if colors is not None:
+        rgb = np.round(255 * np.clip(np.asarray(colors, dtype=float), 0, 1))
+        chunks.append(rgb.astype(np.uint8).tobytes())
+    data = gzip.compress(b"".join(chunks), compresslevel=9, mtime=0)
+    return dict(
+        vertices=len(verts),
+        faces=len(faces),
+        offset=[float(x) for x in low],
+        scale=[float(x) for x in scale],
+        colors=colors is not None,
+        data=base64.b64encode(data).decode("ascii"),
+    )
+
+
+def decode_mesh(mesh):
+    """Vertices, faces and colors (or None) of a mesh stored by `encode_mesh`."""
+    raw = gzip.decompress(base64.b64decode(mesh["data"]))
+    n_index, n_verts = 3 * mesh["faces"], mesh["vertices"]
+    faces = np.cumsum(np.frombuffer(raw, "<i4", n_index)).reshape(-1, 3)
+    grid = np.frombuffer(raw, "<u2", 3 * n_verts, 4 * n_index).reshape(-1, 3)
+    verts = np.array(mesh["offset"]) + grid * np.array(mesh["scale"])
+    colors = None
+    if mesh["colors"]:
+        colors = np.frombuffer(raw, np.uint8, 3 * n_verts, 4 * n_index + 6 * n_verts)
+        colors = colors.reshape(-1, 3) / 255.0
+    return verts, faces, colors
+
+
+def _viewer_view(center, radius, right, up, toward, presets, turn=30.0, tilt=15.0):
+    """Camera settings of a 3D view.
+
+    The view starts from direction `toward`, turned by `turn` degrees towards
+    `right` and tilted by `tilt` degrees towards `up`. Dragging the mouse sideways
+    turns the model around `up`. `presets` maps names of the buttons to
+    (right, up, towards the viewer) directions.
+    """
+    right, up, toward = (np.asarray(v, dtype=float) for v in (right, up, toward))
+    turn, tilt = np.radians(turn), np.radians(tilt)
+    start = np.cos(tilt) * (np.cos(turn) * toward + np.sin(turn) * right)
+    start = start + np.sin(tilt) * up
+    return dict(
+        center=[float(x) for x in center],
+        radius=float(radius),
+        axis=up.tolist(),
+        start=dict(up=up.tolist(), toward=start.tolist()),
+        presets=[
+            dict(name=name, up=[float(x) for x in u], toward=[float(x) for x in t])
+            for name, (_, u, t) in presets.items()
+        ],
+    )
+
+
+def viewer_html(
+    element_id, layers, view=None, exclusive=False, legend=None, explode=None
+):
+    """HTML of an interactive 3D view (needs VIEWER_JS in the page).
+
+    `layers` is a list of dicts with the name, color, opacity and mesh (from
+    `encode_mesh`) of each model; optional keys: `visible` (bool) and
+    `colors_label` (label of the checkbox that shows the colors of the mesh). With
+    `exclusive`, one layer is shown at a time and every layer has its own `view`
+    (from `_viewer_view`); otherwise all layers share `view`. With `explode`
+    (dict with the `label` of a slider, the `distance` in mm at the end of the
+    slider, and its `start` between 0 and 1), the layers that have an `explode`
+    direction are moved along it by the slider.
+    """
+    config = dict(
+        layers=layers, view=view, exclusive=exclusive, legend=legend, explode=explode
+    )
+    # "<" is escaped so that no text in the data can end the script element
+    data = json.dumps(config, separators=(",", ":")).replace("<", "\\u003c")
+    return (
+        "<div class='viewer' data-config='{id}-data'><canvas aria-label='Interactive "
+        "3D view'></canvas><div class='viewer-legend' hidden></div>"
+        "<div class='viewer-bar'></div><p class='viewer-msg' hidden></p>"
+        "<noscript><p class='viewer-msg'>Turn on JavaScript to rotate the models."
+        "</p></noscript></div>"
+        "<script type='application/json' id='{id}-data'>{data}</script>"
+    ).format(id=element_id, data=data)
+
+
+def scene_viewer_html(head, case_tris, custom_tris, center, head_colors=None):
+    """Interactive 3D view of the head model inside the headcase.
+
+    `head` is the decimated head model (vertices, faces). `head_colors` is None or a
+    function that maps vertices (n, 3) of the head model to RGB colors (n, 3)
+    showing the wall thickness.
+    """
+    layers = []
+    # robust extent of the models: ignore stray tiny components
+    extent = []
+    verts, faces = head
+    extent.append(np.percentile(np.linalg.norm(verts - center, axis=1), 99.9))
+    layers.append(
+        dict(
+            name="Head model",
+            color="#b9b9b9",
+            opacity=1.0,
+            mesh=encode_mesh(
+                verts, faces, None if head_colors is None else head_colors(verts)
+            ),
+        )
+    )
+    if head_colors is not None:
+        layers[-1]["colors_label"] = "Color by wall thickness"
+    if custom_tris is not None:
+        verts, faces = decimate(custom_tris, VIEWER_TRIANGLES["customizations"])
+        if len(faces):
+            extent.append(np.linalg.norm(verts - center, axis=1).max())
+            layers.append(
+                dict(
+                    name="Customizations (removed)",
+                    color=ORANGE,
+                    opacity=0.45,
+                    mesh=encode_mesh(verts, faces),
+                )
+            )
+    verts, faces = decimate(case_tris, VIEWER_TRIANGLES["case"])
+    layers.append(
+        dict(name="Headcase block", color=BLUE, opacity=0.22, mesh=encode_mesh(verts, faces))
+    )
+    extent.append(np.percentile(np.linalg.norm(verts - center, axis=1), 99.5))
+    view = _viewer_view(center, max(extent), *VIEWS["Front"], presets=VIEWS)
+    legend = None
+    if head_colors is not None:
+        legend = dict(
+            gradient=SEQUENTIAL,
+            low="0 mm",
+            high="{:g} mm or more".format(MAX_WALL_SHOWN),
+            label="Wall thickness",
+            items=[
+                [GRAY, "Not covered (openings, customizations)"],
+                [CRITICAL, "Head sticks out"],
+            ],
+        )
+    return viewer_html("viewer-headcase", layers, view=view, legend=legend)
+
+
+def parts_viewer_html(parts_tris, rng, head=None, center=None, case_bounds=None):
+    """Interactive 3D view of the generated parts.
+
+    When all the parts can be put back where they were cut from the headcase block
+    (`place_part`), they are shown assembled around the head model (`head`:
+    decimated vertices and faces), with a slider that moves them apart. Otherwise,
+    they are shown one at a time, as they will be printed.
+
+    Returns the HTML and whether the parts are assembled.
+    """
+    placed = {
+        name: place_part(name, tris.reshape(-1, 3), case_bounds)
+        for name, tris in parts_tris.items()
+    }
+    if placed and all(p is not None for p in placed.values()):
+        return _assembled_parts_html(parts_tris, placed, head, center), True
+
+    layers = []
+    for name, tris in parts_tris.items():
+        points = sample_surface(tris, 200000, rng)[0]
+        part_center, extent, up, near = part_view(name, points)
+        right = np.cross(up, near)
+        presets = {"Carved side": (right, up, near), "Outside": (-right, up, -near)}
+        verts, faces = decimate(tris, VIEWER_TRIANGLES["part"])
+        layers.append(
+            dict(
+                name=name,
+                color=BLUE,
+                opacity=1.0,
+                mesh=encode_mesh(verts, faces),
+                view=_viewer_view(
+                    part_center, 0.5 * np.linalg.norm(extent), right, up, near,
+                    presets, turn=25.0, tilt=20.0,
+                ),
+            )
+        )
+    return viewer_html("viewer-parts", layers, exclusive=True), False
+
+
+def _assembled_parts_html(parts_tris, placed, head, center):
+    layers, part_centers, placed_verts = [], [], []
+    for name, tris in parts_tris.items():
+        rotation, translation = placed[name]
+        verts, faces = decimate(tris, VIEWER_TRIANGLES["part"])
+        verts = verts @ rotation.T + translation
+        placed_verts.append(verts)
+        part_centers.append((verts.min(0) + verts.max(0)) / 2)
+        key = os.path.splitext(os.path.basename(name))[0]
+        layers.append(
+            dict(
+                name=name,
+                color=PART_COLORS.get(key, BLUE),
+                opacity=1.0,
+                mesh=encode_mesh(verts, faces),
+            )
+        )
+    # each part moves away from the middle of the headcase when separated
+    middle = np.mean(part_centers, axis=0)
+    if center is None:
+        center = middle
+    extent = [
+        np.percentile(np.linalg.norm(verts - center, axis=1), 99.5)
+        for verts in placed_verts
+    ]
+    for layer, part_center in zip(layers, part_centers):
+        direction = part_center - middle
+        direction /= max(np.linalg.norm(direction), 1e-9)
+        layer["explode"] = [float(x) for x in direction]
+    if head is not None:
+        layers.insert(
+            0,
+            dict(
+                name="Head model",
+                color="#b9b9b9",
+                opacity=1.0,
+                mesh=encode_mesh(*head),
+            ),
+        )
+    radius = max(extent)
+    view = _viewer_view(center, 1.3 * radius, *VIEWS["Front"], presets=VIEWS)
+    return viewer_html(
+        "viewer-parts",
+        layers,
+        view=view,
+        explode=dict(label="Separate the parts", distance=0.6 * radius, start=0.4),
+    )
+
+
+# Interactive 3D views (WebGL 2), drawn in the browser: no server is needed. The
+# models are stored in the page by `encode_mesh`.
+VIEWER_JS = r"""
+(() => {
+  "use strict";
+  const FOV = (30 * Math.PI) / 180;
+  const VERTEX = `#version 300 es
+uniform mat4 modelView, projection;
+uniform vec3 offset;
+in vec3 position, normal, color;
+out vec3 vPosition, vNormal, vColor;
+void main() {
+  vec4 p = modelView * vec4(position + offset, 1.0);
+  vPosition = p.xyz;
+  vNormal = mat3(modelView) * normal;
+  vColor = color;
+  gl_Position = projection * p;
+}`;
+  const FRAGMENT = `#version 300 es
+precision highp float;
+in vec3 vPosition, vNormal, vColor;
+uniform vec3 tint;
+uniform float alpha, useColors;
+out vec4 fragColor;
+void main() {
+  vec3 eye = normalize(-vPosition);
+  vec3 face = normalize(cross(dFdx(vPosition), dFdy(vPosition)));
+  if (dot(face, eye) < 0.0) face = -face;
+  vec3 n = normalize(vNormal);
+  if (dot(n, face) < 0.0) n = -n;
+  vec3 light = normalize(vec3(0.25, 0.35, 1.0));
+  float diffuse = max(dot(n, light), 0.0);
+  float shine = pow(max(dot(reflect(-light, n), eye), 0.0), 40.0);
+  vec3 base = mix(tint, vColor, useColors);
+  fragColor = vec4(base * (0.4 + 0.6 * diffuse) + 0.12 * shine, alpha);
+}`;
+
+  const dot = (a, b) => a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+  const cross = (a, b) => [
+    a[1] * b[2] - a[2] * b[1],
+    a[2] * b[0] - a[0] * b[2],
+    a[0] * b[1] - a[1] * b[0],
+  ];
+  const add = (a, b) => [a[0] + b[0], a[1] + b[1], a[2] + b[2]];
+  const scale = (a, s) => [a[0] * s, a[1] * s, a[2] * s];
+  const unit = (a) => scale(a, 1 / (Math.hypot(a[0], a[1], a[2]) || 1));
+  const rotate = (v, k, angle) => {
+    // Rodrigues' rotation of v around the unit vector k
+    const c = Math.cos(angle), s = Math.sin(angle);
+    return add(add(scale(v, c), scale(cross(k, v), s)), scale(k, dot(k, v) * (1 - c)));
+  };
+  const hexColor = (h) => [1, 3, 5].map((i) => parseInt(h.slice(i, i + 2), 16) / 255);
+
+  async function decode(mesh) {
+    const text = atob(mesh.data);
+    const packed = new Uint8Array(text.length);
+    for (let i = 0; i < text.length; i++) packed[i] = text.charCodeAt(i);
+    const stream = new Blob([packed]).stream().pipeThrough(new DecompressionStream("gzip"));
+    const raw = await new Response(stream).arrayBuffer();
+    const nFaces = mesh.faces, nIndex = 3 * nFaces, nVerts = mesh.vertices;
+    const delta = new Int32Array(raw, 0, nIndex);
+    const index = new Uint32Array(nIndex);
+    for (let i = 0, last = 0; i < nIndex; i++) index[i] = last += delta[i];
+    const grid = new Uint16Array(raw, 4 * nIndex, 3 * nVerts);
+    const pos = new Float32Array(3 * nVerts);
+    for (let i = 0; i < 3 * nVerts; i++) {
+      pos[i] = mesh.offset[i % 3] + grid[i] * mesh.scale[i % 3];
+    }
+    const col = mesh.colors ? new Uint8Array(raw, 4 * nIndex + 6 * nVerts, 3 * nVerts) : null;
+    // Angle-weighted auto-smooth normals: blend only across incident faces within
+    // ~37 deg of the corner's face normal (cos > 0.8), so sharp CAD edges stay crisp.
+    const fn = new Float32Array(3 * nFaces);
+    const ang = new Float32Array(nIndex);
+    const head = new Int32Array(nVerts).fill(-1);
+    const next = new Int32Array(nIndex);
+    const cornerAngle = (ux, uy, uz, vx, vy, vz, lu, lv) => {
+      if (lu === 0 || lv === 0) return 0;
+      const c = (ux * vx + uy * vy + uz * vz) / (lu * lv);
+      return Math.acos(Math.max(-1, Math.min(1, c)));
+    };
+    for (let f = 0; f < nFaces; f++) {
+      const k = 3 * f;
+      const ia = index[k], ib = index[k + 1], ic = index[k + 2];
+      next[k] = head[ia]; head[ia] = k;
+      next[k + 1] = head[ib]; head[ib] = k + 1;
+      next[k + 2] = head[ic]; head[ic] = k + 2;
+      const a = 3 * ia, b = 3 * ib, c = 3 * ic;
+      const abx = pos[b] - pos[a], aby = pos[b + 1] - pos[a + 1], abz = pos[b + 2] - pos[a + 2];
+      const acx = pos[c] - pos[a], acy = pos[c + 1] - pos[a + 1], acz = pos[c + 2] - pos[a + 2];
+      const bcx = pos[c] - pos[b], bcy = pos[c + 1] - pos[b + 1], bcz = pos[c + 2] - pos[b + 2];
+      const nx = aby * acz - abz * acy, ny = abz * acx - abx * acz, nz = abx * acy - aby * acx;
+      const nl = Math.hypot(nx, ny, nz);
+      if (nl > 0) {
+        fn[k] = nx / nl; fn[k + 1] = ny / nl; fn[k + 2] = nz / nl;
+      } else {
+        fn[k + 2] = 1;
+      }
+      const lab = Math.hypot(abx, aby, abz), lac = Math.hypot(acx, acy, acz), lbc = Math.hypot(bcx, bcy, bcz);
+      ang[k] = cornerAngle(abx, aby, abz, acx, acy, acz, lab, lac);
+      ang[k + 1] = cornerAngle(-abx, -aby, -abz, bcx, bcy, bcz, lab, lbc);
+      ang[k + 2] = cornerAngle(-acx, -acy, -acz, -bcx, -bcy, -bcz, lac, lbc);
+    }
+    const position = new Float32Array(3 * nIndex);
+    const normal = new Float32Array(3 * nIndex);
+    const colors = col ? new Uint8Array(3 * nIndex) : null;
+    for (let k = 0; k < nIndex; k++) {
+      const v = index[k], v3 = 3 * v, k3 = 3 * k, f3 = 3 * ((k / 3) | 0);
+      position[k3] = pos[v3]; position[k3 + 1] = pos[v3 + 1]; position[k3 + 2] = pos[v3 + 2];
+      if (colors) {
+        colors[k3] = col[v3]; colors[k3 + 1] = col[v3 + 1]; colors[k3 + 2] = col[v3 + 2];
+      }
+      const fx = fn[f3], fy = fn[f3 + 1], fz = fn[f3 + 2];
+      let nx = 0, ny = 0, nz = 0;
+      for (let j = head[v]; j >= 0; j = next[j]) {
+        const g3 = 3 * ((j / 3) | 0);
+        const gx = fn[g3], gy = fn[g3 + 1], gz = fn[g3 + 2];
+        if (fx * gx + fy * gy + fz * gz > 0.8) {
+          const w = ang[j];
+          nx += gx * w; ny += gy * w; nz += gz * w;
+        }
+      }
+      const nl = Math.hypot(nx, ny, nz);
+      if (nl > 0) {
+        normal[k3] = nx / nl; normal[k3 + 1] = ny / nl; normal[k3 + 2] = nz / nl;
+      } else {
+        normal[k3] = fx; normal[k3 + 1] = fy; normal[k3 + 2] = fz;
+      }
+    }
+    return { count: nIndex, position, normal, colors };
+  }
+
+  function program(gl) {
+    const prog = gl.createProgram();
+    for (const [type, source] of [[gl.VERTEX_SHADER, VERTEX], [gl.FRAGMENT_SHADER, FRAGMENT]]) {
+      const shader = gl.createShader(type);
+      gl.shaderSource(shader, source);
+      gl.compileShader(shader);
+      if (!gl.getShaderParameter(shader, gl.COMPILE_STATUS)) {
+        throw new Error(gl.getShaderInfoLog(shader));
+      }
+      gl.attachShader(prog, shader);
+    }
+    gl.linkProgram(prog);
+    if (!gl.getProgramParameter(prog, gl.LINK_STATUS)) throw new Error(gl.getProgramInfoLog(prog));
+    return prog;
+  }
+
+  function element(tag, props, children) {
+    const el = Object.assign(document.createElement(tag), props || {});
+    for (const child of children || []) el.append(child);
+    return el;
+  }
+
+  async function setup(root, config) {
+    const canvas = root.querySelector("canvas");
+    const bar = root.querySelector(".viewer-bar");
+    const gl = canvas.getContext("webgl2", { alpha: false, antialias: true });
+    if (!gl || typeof DecompressionStream === "undefined") throw new Error("WebGL 2 is not available");
+    const prog = program(gl);
+    const attrib = (name) => gl.getAttribLocation(prog, name);
+    const uniform = (name) => gl.getUniformLocation(prog, name);
+    const loc = { position: attrib("position"), normal: attrib("normal"), color: attrib("color") };
+
+    const layers = [];
+    for (const spec of config.layers) {
+      const mesh = await decode(spec.mesh);
+      const vao = gl.createVertexArray();
+      gl.bindVertexArray(vao);
+      const buffer = (location, data, type, normalized) => {
+        if (location < 0) return;
+        gl.bindBuffer(gl.ARRAY_BUFFER, gl.createBuffer());
+        gl.bufferData(gl.ARRAY_BUFFER, data, gl.STATIC_DRAW);
+        gl.enableVertexAttribArray(location);
+        gl.vertexAttribPointer(location, 3, type, normalized, 0, 0);
+      };
+      buffer(loc.position, mesh.position, gl.FLOAT, false);
+      buffer(loc.normal, mesh.normal, gl.FLOAT, false);
+      if (mesh.colors) buffer(loc.color, mesh.colors, gl.UNSIGNED_BYTE, true);
+      gl.bindVertexArray(null);
+      layers.push({
+        spec, vao, count: mesh.count, tint: hexColor(spec.color),
+        visible: spec.visible !== false, useColors: false,
+      });
+    }
+
+    let active = 0;  // the layer shown, when one layer is shown at a time
+    let separation = config.explode ? config.explode.start : 0;
+    const view = () => (config.exclusive ? layers[active].spec.view : config.view);
+    const camera = {};
+    let pending = false;
+    const redraw = () => {
+      if (!pending) {
+        pending = true;
+        requestAnimationFrame(draw);
+      }
+    };
+    function orient(direction) {
+      const v = view();
+      camera.center = v.center.slice();
+      camera.toward = unit(direction.toward);
+      camera.up = unit(add(direction.up, scale(camera.toward, -dot(direction.up, camera.toward))));
+      camera.right = cross(camera.up, camera.toward);
+      redraw();
+    }
+    function reset() {
+      camera.distance = (1.08 * view().radius) / Math.sin(FOV / 2);
+      orient(view().start);
+    }
+
+    function draw() {
+      pending = false;
+      const ratio = window.devicePixelRatio || 1;
+      const width = Math.max(1, Math.round(canvas.clientWidth * ratio));
+      const height = Math.max(1, Math.round(canvas.clientHeight * ratio));
+      if (canvas.width !== width || canvas.height !== height) {
+        canvas.width = width;
+        canvas.height = height;
+      }
+      gl.viewport(0, 0, width, height);
+      gl.clearColor(1, 1, 1, 1);
+      gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
+      gl.enable(gl.DEPTH_TEST);
+      gl.useProgram(prog);
+      const radius = view().radius, d = camera.distance;
+      const near = Math.max(d - 2 * radius, 0.02 * d), far = d + 2 * radius;
+      const f = 1 / Math.tan(FOV / 2), q = 1 / (near - far);
+      gl.uniformMatrix4fv(uniform("projection"), false, new Float32Array([
+        f * height / width, 0, 0, 0, 0, f, 0, 0, 0, 0, (far + near) * q, -1, 0, 0, 2 * far * near * q, 0,
+      ]));
+      const { right: r, up: u, toward: t, center: c } = camera;
+      gl.uniformMatrix4fv(uniform("modelView"), false, new Float32Array([
+        r[0], u[0], t[0], 0, r[1], u[1], t[1], 0, r[2], u[2], t[2], 0,
+        -dot(r, c), -dot(u, c), -dot(t, c) - d, 1,
+      ]));
+      const shown = layers.filter((layer, i) => (config.exclusive ? i === active : layer.visible));
+      // opaque models first, then the translucent ones on top
+      for (const translucent of [false, true]) {
+        for (const layer of shown) {
+          if (layer.spec.opacity < 1 !== translucent) continue;
+          gl.depthMask(!translucent);
+          if (translucent) {
+            gl.enable(gl.BLEND);
+            gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
+          } else {
+            gl.disable(gl.BLEND);
+          }
+          const away = layer.spec.explode || [0, 0, 0];
+          const shift = config.explode ? separation * config.explode.distance : 0;
+          gl.uniform3fv(uniform("offset"), scale(away, shift));
+          gl.uniform3fv(uniform("tint"), layer.tint);
+          gl.uniform1f(uniform("alpha"), layer.spec.opacity);
+          gl.uniform1f(uniform("useColors"), layer.useColors ? 1 : 0);
+          gl.bindVertexArray(layer.vao);
+          gl.drawArrays(gl.TRIANGLES, 0, layer.count);
+        }
+      }
+      gl.bindVertexArray(null);
+      gl.depthMask(true);
+    }
+
+    // mouse and touch: drag to rotate, shift-drag or right-drag to move, wheel to zoom
+    let drag = null;
+    canvas.addEventListener("pointerdown", (e) => {
+      drag = { x: e.clientX, y: e.clientY, move: e.shiftKey || e.button !== 0 };
+      canvas.setPointerCapture(e.pointerId);
+    });
+    canvas.addEventListener("pointermove", (e) => {
+      if (!drag) return;
+      const dx = e.clientX - drag.x, dy = e.clientY - drag.y;
+      drag.x = e.clientX;
+      drag.y = e.clientY;
+      if (drag.move) {
+        const step = (2 * camera.distance * Math.tan(FOV / 2)) / canvas.clientHeight;
+        camera.center = add(camera.center, add(scale(camera.right, -dx * step), scale(camera.up, dy * step)));
+      } else {
+        const axis = view().axis;
+        for (const k of ["right", "up", "toward"]) camera[k] = rotate(camera[k], axis, -0.008 * dx);
+        for (const k of ["up", "toward"]) camera[k] = rotate(camera[k], camera.right, -0.008 * dy);
+        camera.toward = unit(camera.toward);
+        camera.right = unit(cross(camera.up, camera.toward));
+        camera.up = cross(camera.toward, camera.right);
+      }
+      redraw();
+    });
+    for (const type of ["pointerup", "pointercancel"]) canvas.addEventListener(type, () => (drag = null));
+    canvas.addEventListener("contextmenu", (e) => e.preventDefault());
+    canvas.addEventListener("dblclick", reset);
+    canvas.addEventListener("wheel", (e) => {
+      e.preventDefault();
+      const amount = e.deltaY * (e.deltaMode === 1 ? 30 : e.deltaMode === 2 ? 300 : 1);
+      const radius = view().radius;
+      camera.distance = Math.min(Math.max(camera.distance * Math.exp(0.0015 * amount), 0.3 * radius), 20 * radius);
+      redraw();
+    }, { passive: false });
+    new ResizeObserver(redraw).observe(canvas);
+
+    // controls
+    const legend = root.querySelector(".viewer-legend");
+    if (config.legend) {
+      const L = config.legend;
+      legend.append(
+        element("span", { textContent: L.label + ": " + L.low }),
+        element("span", { className: "viewer-gradient", style: "background: linear-gradient(to right, " + L.gradient.join(", ") + ")" }),
+        element("span", { textContent: L.high }),
+      );
+      for (const [color, label] of L.items) {
+        legend.append(element("span", { className: "viewer-swatch", style: "background: " + color }), element("span", { textContent: label }));
+      }
+    }
+    const presets = element("span", { className: "viewer-presets" });
+    function showPresets() {
+      presets.replaceChildren(element("span", { className: "viewer-hint", textContent: "View:" }));
+      for (const p of view().presets) {
+        presets.append(element("button", { type: "button", textContent: p.name, onclick: () => orient(p) }));
+      }
+      presets.append(element("button", { type: "button", textContent: "Reset", onclick: reset }));
+    }
+    if (config.exclusive) {
+      const select = element("select", { "aria-label": "Model" }, layers.map((layer, i) => new Option(layer.spec.name, i)));
+      select.addEventListener("change", () => {
+        active = Number(select.value);
+        showPresets();
+        reset();
+      });
+      bar.append(element("label", {}, ["Part: ", select]));
+    } else {
+      for (const layer of layers) {
+        const box = element("input", { type: "checkbox", checked: layer.visible });
+        box.addEventListener("change", () => {
+          layer.visible = box.checked;
+          redraw();
+        });
+        const swatch = element("span", { className: "viewer-swatch", style: "background: " + layer.spec.color });
+        bar.append(element("label", {}, [box, " ", swatch, layer.spec.name]));
+      }
+    }
+    for (const layer of layers) {
+      if (!layer.spec.colors_label) continue;
+      const box = element("input", { type: "checkbox" });
+      box.addEventListener("change", () => {
+        layer.useColors = box.checked;
+        legend.hidden = !layers.some((l) => l.useColors);
+        redraw();
+      });
+      bar.append(element("label", {}, [box, " " + layer.spec.colors_label]));
+    }
+    if (config.explode) {
+      const slider = element("input", {
+        type: "range", min: 0, max: 100, value: Math.round(100 * separation),
+      });
+      slider.addEventListener("input", () => {
+        separation = Number(slider.value) / 100;
+        redraw();
+      });
+      bar.append(element("label", {}, [config.explode.label + " ", slider]));
+    }
+    bar.append(presets);
+    bar.append(element("span", {
+      className: "viewer-hint",
+      textContent: "Drag to rotate, shift-drag or right-drag to move, scroll to zoom, double-click to reset.",
+    }));
+    showPresets();
+    reset();
+  }
+
+  for (const root of document.querySelectorAll(".viewer")) {
+    const fail = (error) => {
+      root.classList.add("failed");
+      const msg = root.querySelector(".viewer-msg");
+      msg.hidden = false;
+      msg.textContent = "The interactive view needs a recent browser with WebGL 2 (" +
+        error.message + "). The images below show the same models.";
+    };
+    try {
+      setup(root, JSON.parse(document.getElementById(root.dataset.config).textContent)).catch(fail);
+    } catch (error) {
+      fail(error);
+    }
+  }
+})();
+"""
+
+
 def _table(rows):
     cells = "".join(
         "<tr><th>{}</th><td>{}</td></tr>".format(html.escape(str(k)), v)
@@ -534,6 +1575,31 @@ img { max-width: 100%; background: #fff; border: 1px solid #e7e7e7;
   border-radius: 8px; }
 .note { color: #666666; font-size: 14px; max-width: 760px; }
 code { background: #efefef; padding: 1px 4px; border-radius: 3px; }
+.viewer { background: #fff; border: 1px solid #e7e7e7; border-radius: 8px;
+  overflow: hidden; }
+.viewer canvas { display: block; width: 100%; height: 520px; touch-action: none;
+  cursor: grab; }
+.viewer canvas:active { cursor: grabbing; }
+.viewer.failed canvas, .viewer.failed .viewer-bar { display: none; }
+.viewer-bar, .viewer-legend { display: flex; flex-wrap: wrap; align-items: center;
+  gap: 6px 14px; padding: 10px 14px; border-top: 1px solid #e7e7e7; font-size: 14px; }
+.viewer-legend { gap: 6px; color: #666666; font-size: 13px; }
+.viewer-legend[hidden] { display: none; }
+.viewer-gradient { display: inline-block; width: 160px; height: 10px;
+  border-radius: 2px; }
+.viewer-swatch { display: inline-block; width: 10px; height: 10px; margin-left: 12px;
+  border-radius: 2px; }
+.viewer-bar label { white-space: nowrap; }
+.viewer-bar .viewer-swatch { margin: 0 5px 0 2px; }
+.viewer-presets { display: inline-flex; flex-wrap: wrap; align-items: center;
+  gap: 4px; }
+.viewer-bar button, .viewer-bar select { font: inherit; font-size: 13px;
+  padding: 3px 9px; border: 1px solid #c2c2c2; border-radius: 6px;
+  background: #fff; color: #191919; }
+.viewer-bar button { cursor: pointer; }
+.viewer-bar button:hover { background: #efefef; }
+.viewer-hint { color: #666666; font-size: 13px; }
+.viewer-msg { color: #666666; font-size: 14px; padding: 0 14px; }
 """
 
 
@@ -547,6 +1613,7 @@ def write_qc_report(
     alignment=None,
     seed=0,
     expand_head_model=0.0,
+    interactive=True,
 ):
     """Write the QC report (HTML) for a headcase.
 
@@ -566,6 +1633,13 @@ def write_qc_report(
         Parameters of the pipeline, shown in the report.
     alignment : dict or None
         Information on the automatic alignment (as stored in `alignment.json`).
+    seed : int
+        Seed of the random sampling of the surfaces.
+    expand_head_model : float
+        The head model was expanded by this much (mm) before carving it.
+    interactive : bool
+        Add interactive 3D views of simplified models (rotated in the browser with
+        WebGL, no server needed; about 1-3 MB larger report).
 
     Returns
     -------
@@ -728,6 +1802,34 @@ def write_qc_report(
             )
         )
 
+    # --- interactive 3D views (never stop the report)
+    viewers = {}
+    if interactive:
+
+        def head_colors(verts):
+            index = cKDTree(fit_points).query(verts, workers=-1)[1]
+            return wall_colors(wall[index], poke[index])
+
+        try:
+            head_mesh = decimate(head_tris, VIEWER_TRIANGLES["head"])
+            viewers["scene"] = scene_viewer_html(
+                head_mesh, case_tris, custom_tris, center, head_colors
+            )
+            if parts_tris:
+                case_verts = case_tris.reshape(-1, 3)
+                case_verts = case_verts[np.all(np.isfinite(case_verts), axis=1)]
+                case_bounds = (case_verts.min(0), case_verts.max(0))
+                viewers["parts"], viewers["assembled"] = parts_viewer_html(
+                    parts_tris,
+                    rng,
+                    head=decimate(head_tris, VIEWER_TRIANGLES["head_with_parts"]),
+                    center=center,
+                    case_bounds=case_bounds,
+                )
+        except Exception as e:
+            print("Cannot add the 3D views to the report: {!r}".format(e), file=sys.stderr)
+            viewers = {}
+
     # --- html
     def esc(value):
         return html.escape(str(value))
@@ -804,6 +1906,13 @@ def write_qc_report(
         "a tape measure or caliper measurement of the participant: a difference of "
         "more than a few mm means that the scan has the wrong scale.</p>"
     )
+    if "scene" in viewers:
+        out.append("<h2>3D view</h2>" + viewers["scene"])
+        out.append(
+            "<p class='note'>Simplified models (at most {:,} triangles for the head), "
+            "for a quick look from any side. The checks and the images below use "
+            "the full models.</p>".format(VIEWER_TRIANGLES["head"])
+        )
 
     for title, fig, note in figures:
         out.append("<h2>{}</h2>".format(esc(title)))
@@ -814,6 +1923,22 @@ def write_qc_report(
         )
         if note:
             out.append("<p class='note'>{}</p>".format(esc(note)))
+
+    if "parts" in viewers:
+        out.append("<h2>Parts in 3D</h2>" + viewers["parts"])
+        if viewers["assembled"]:
+            note = (
+                "Simplified models of the parts, put back where they were cut from "
+                "the headcase (the top of the head up, the face to the front), "
+                "around the head model. Use the slider to move the parts apart, and "
+                "the checkboxes to hide them."
+            )
+        else:
+            note = (
+                "Simplified models of the parts, one at a time, as they will be "
+                "printed (the parts could not be put back together)."
+            )
+        out.append("<p class='note'>{}</p>".format(esc(note)))
 
     if part_rows:
         out.append("<h2>Generated parts</h2><table><tr><th>Part</th>")
@@ -841,7 +1966,10 @@ def write_qc_report(
                 )
             )
         out.append("</table></details>")
-    out.append("</main></body></html>")
+    out.append("</main>")
+    if viewers:
+        out.append("<script>{}</script>".format(VIEWER_JS))
+    out.append("</body></html>")
 
     with open(report_path, "w", encoding="utf-8") as f:
         f.write("\n".join(out))
