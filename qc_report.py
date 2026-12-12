@@ -541,15 +541,16 @@ PART_ORIENTATIONS = dict(
     front_top=((0, 1, 0), (0, 0, 1), (0, -1, 0)),
     back_top=((0, -1, 0), (0, 0, -1), (0, 1, 0)),
 )
-# The cubes that cut the parts out of the headcase block (center and half-size, see
-# blender_code.py), in the coordinates of the headcase.
+# The cubes that cut the parts out of the headcase block, and the extra translation
+# applied to each part after rotating it around the cube center (see blender_code.py).
+# Each entry is (cube_center, half_size, translation), in headcase coordinates.
 PART_CUBES = dict(
-    front=((0, 0, 200), 199.9),
-    back=((0, 0, -200), 199.9),
-    front_bottom=((0, -20, 100), 99.9),
-    back_bottom=((0, -20, -100), 99.9),
-    front_top=((0, 180, 100), 99.9),
-    back_top=((0, 180, -100), 99.9),
+    front=((0, 0, 200), 199.9, (0, 0, 0)),
+    back=((0, 0, -200), 199.9, (0, 0, 0)),
+    front_bottom=((0, -20, 100), 99.9, (0, 0, 0)),
+    back_bottom=((0, -20, -100), 99.9, (0, 0, 200)),
+    front_top=((0, 180, 100), 99.9, (0, 0, 0)),
+    back_top=((0, 180, -100), 99.9, (0, 0, 0)),
 )
 # A different color for every part in the 3D view of the assembled parts
 PART_COLORS = dict(
@@ -562,28 +563,30 @@ PART_COLORS = dict(
 )
 
 
-def place_part(name, points, case_points, case_tree=None):
-    """Rigid transform that puts a part back where it was cut from the headcase.
+def place_part(name, points=None, case_bounds=None):
+    """Exact rigid transform that puts a part back where it was cut from the headcase.
 
-    Blender turns the parts to lay them flat for printing (`PART_ORIENTATIONS`) and
-    moves some of them. The rotation is undone exactly. The translation is first
-    found by matching the extent of the part with the region of the headcase block
-    that it was cut from (`PART_CUBES`), then refined by fitting the outer surface
-    of the part, which is the surface of the block, to `case_points` (surface
-    samples of the headcase block).
+    In ``blender_code.py``, each part is cut with a cube centered at ``c``
+    (`PART_CUBES`), rotated around ``c`` (`PART_ORIENTATIONS`), and optionally
+    translated by ``shift``. This returns the exact inverse transform.
 
     Parameters
     ----------
     name : str
         Name of the part file (for example ``front.stl``).
-    points : array (n, 3)
-        Surface samples of the part, in the coordinates of the part file.
+    points : array (n, 3) or None
+        Optional vertices or surface samples of the part, in the coordinates of
+        the part file. When given, they are checked to lie inside the part's
+        cutting cube (and inside `case_bounds`, if given).
+    case_bounds : tuple of (low, high) or None
+        Optional bounding box ``(min_xyz, max_xyz)`` of the headcase block, used
+        with `points` to reject parts that do not match this headcase.
 
     Returns
     -------
     (rotation, translation), such that ``points @ rotation.T + translation`` are the
     points in the coordinates of the headcase, or None if the part is unknown or
-    does not fit the headcase block.
+    fails the bounds check.
     """
     key = os.path.splitext(os.path.basename(name))[0]
     if key not in PART_ORIENTATIONS or key not in PART_CUBES:
@@ -592,34 +595,28 @@ def place_part(name, points, case_points, case_tree=None):
     up, front = np.array(head_up, dtype=float), np.array(head_front, dtype=float)
     # the columns are the directions of x, y, z of the headcase in the part file
     rotation = np.column_stack([np.cross(up, front), up, front]).T
-    rotated = points @ rotation.T
-
-    cube_center, half = np.array(PART_CUBES[key][0], dtype=float), PART_CUBES[key][1]
-    # the surface of the block inside the cube is the outer surface of the part
-    in_cube = np.all(np.abs(case_points - cube_center) < half, axis=1)
-    if in_cube.sum() < 1000:
-        return None
-    # robust extents: ignore stray tiny components
-    low = np.percentile(case_points[in_cube], 0.01, axis=0)
-    high = np.percentile(case_points[in_cube], 99.99, axis=0)
-    part_low = np.percentile(rotated, 0.01, axis=0)
-    part_high = np.percentile(rotated, 99.99, axis=0)
-    start = (low + high) / 2 - (part_low + part_high) / 2
-
-    tree = case_tree if case_tree is not None else cKDTree(case_points)
-    subset = rotated[:: max(1, len(rotated) // 20000)]
-    translation = start.copy()
-    for threshold in (10.0, 5.0, 3.0, 2.0, 2.0, 1.5, 1.5, 1.5):
-        moved = subset + translation
-        # (bounded searches are fast also far from the headcase)
-        dist, index = tree.query(moved, distance_upper_bound=threshold, workers=-1)
-        close = dist < threshold
-        if close.sum() < 100:
+    cube_center, half, shift = PART_CUBES[key]
+    cube_center = np.array(cube_center, dtype=float)
+    shift = np.array(shift, dtype=float)
+    # Blender: saved = (original - c) @ rotation + c + shift
+    # Inverse: original = (saved - c - shift) @ rotation.T + c
+    translation = cube_center - (cube_center + shift) @ rotation.T
+    if points is not None:
+        pts = np.asarray(points, dtype=float).reshape(-1, 3)
+        pts = pts[np.all(np.isfinite(pts), axis=1)]
+        if len(pts) == 0:
             return None
-        translation += (case_points[index[close]] - moved[close]).mean(0)
-    dist = tree.query(subset + translation, distance_upper_bound=1.0, workers=-1)[0]
-    if np.mean(dist < 1.0) < 0.2 or np.linalg.norm(translation - start) > 20.0:
-        return None
+        placed = pts @ rotation.T + translation
+        tol = 1.0  # mm
+        in_cube = np.all(np.abs(placed - cube_center) <= half + tol, axis=1)
+        if np.mean(in_cube) < 0.99:
+            return None
+        if case_bounds is not None:
+            low = np.asarray(case_bounds[0], dtype=float)
+            high = np.asarray(case_bounds[1], dtype=float)
+            in_case = np.all((placed >= low - tol) & (placed <= high + tol), axis=1)
+            if np.mean(in_case) < 0.99:
+                return None
     return rotation, translation
 
 
@@ -901,31 +898,27 @@ def scene_viewer_html(head, case_tris, custom_tris, center, head_colors=None):
     return viewer_html("viewer-headcase", layers, view=view, legend=legend)
 
 
-def parts_viewer_html(parts_tris, rng, case_points=None, head=None, center=None):
+def parts_viewer_html(parts_tris, rng, head=None, center=None, case_bounds=None):
     """Interactive 3D view of the generated parts.
 
     When all the parts can be put back where they were cut from the headcase block
-    (`place_part`, needs `case_points`: surface samples of the block), they are
-    shown assembled around the head model (`head`: decimated vertices and faces),
-    with a slider that moves them apart. Otherwise, they are shown one at a time, as
-    they will be printed.
+    (`place_part`), they are shown assembled around the head model (`head`:
+    decimated vertices and faces), with a slider that moves them apart. Otherwise,
+    they are shown one at a time, as they will be printed.
 
     Returns the HTML and whether the parts are assembled.
     """
-    samples = {
-        name: sample_surface(tris, 200000, rng)[0] for name, tris in parts_tris.items()
+    placed = {
+        name: place_part(name, tris.reshape(-1, 3), case_bounds)
+        for name, tris in parts_tris.items()
     }
-    placed = {}
-    if case_points is not None and center is not None:
-        tree = cKDTree(case_points)
-        for name, points in samples.items():
-            placed[name] = place_part(name, points, case_points, tree)
     if placed and all(p is not None for p in placed.values()):
         return _assembled_parts_html(parts_tris, placed, head, center), True
 
     layers = []
     for name, tris in parts_tris.items():
-        part_center, extent, up, near = part_view(name, samples[name])
+        points = sample_surface(tris, 200000, rng)[0]
+        part_center, extent, up, near = part_view(name, points)
         right = np.cross(up, near)
         presets = {"Carved side": (right, up, near), "Outside": (-right, up, -near)}
         verts, faces = decimate(tris, VIEWER_TRIANGLES["part"])
@@ -945,13 +938,13 @@ def parts_viewer_html(parts_tris, rng, case_points=None, head=None, center=None)
 
 
 def _assembled_parts_html(parts_tris, placed, head, center):
-    layers, part_centers, extent = [], [], []
+    layers, part_centers, placed_verts = [], [], []
     for name, tris in parts_tris.items():
         rotation, translation = placed[name]
         verts, faces = decimate(tris, VIEWER_TRIANGLES["part"])
         verts = verts @ rotation.T + translation
+        placed_verts.append(verts)
         part_centers.append((verts.min(0) + verts.max(0)) / 2)
-        extent.append(np.percentile(np.linalg.norm(verts - center, axis=1), 99.5))
         key = os.path.splitext(os.path.basename(name))[0]
         layers.append(
             dict(
@@ -963,6 +956,12 @@ def _assembled_parts_html(parts_tris, placed, head, center):
         )
     # each part moves away from the middle of the headcase when separated
     middle = np.mean(part_centers, axis=0)
+    if center is None:
+        center = middle
+    extent = [
+        np.percentile(np.linalg.norm(verts - center, axis=1), 99.5)
+        for verts in placed_verts
+    ]
     for layer, part_center in zip(layers, part_centers):
         direction = part_center - middle
         direction /= max(np.linalg.norm(direction), 1e-9)
@@ -1609,12 +1608,15 @@ def write_qc_report(
                 head_mesh, case_tris, custom_tris, center, head_colors
             )
             if parts_tris:
+                case_verts = case_tris.reshape(-1, 3)
+                case_verts = case_verts[np.all(np.isfinite(case_verts), axis=1)]
+                case_bounds = (case_verts.min(0), case_verts.max(0))
                 viewers["parts"], viewers["assembled"] = parts_viewer_html(
                     parts_tris,
                     rng,
-                    case_points=case[0],
                     head=decimate(head_tris, VIEWER_TRIANGLES["head_with_parts"]),
                     center=center,
+                    case_bounds=case_bounds,
                 )
         except Exception as e:
             print("Cannot add the 3D views to the report: {!r}".format(e), file=sys.stderr)
