@@ -75,8 +75,8 @@ def test_decimate_sphere():
     verts, faces = qc_report.decimate(tris, 2000)
     assert 500 < len(faces) <= 2000
     np.testing.assert_allclose(np.linalg.norm(verts, axis=1), 100, atol=1.0)
-    # (almost) closed: vertex clustering can leave a few non-manifold edges
-    assert _boundary_edges(faces) < 0.01 * len(faces)
+    # closed manifold surface: no holes torn by decimation
+    assert _boundary_edges(faces) == 0
     # all the triangles still face outwards
     corners = verts[faces]
     normals, _ = qc_report.triangle_normals_areas(corners)
@@ -90,6 +90,7 @@ def test_decimate_keeps_sharp_edges():
     tris = qc_report.read_stl(CASE)
     verts, faces = qc_report.decimate(tris, 3000)
     assert len(faces) <= 3000
+    assert _boundary_edges(faces) == 0
     original = tris.reshape(-1, 3)
     # the corners of the block are kept (vertices are placed on the planes of the
     # original triangles, not averaged)

@@ -182,107 +182,283 @@ def _vertex_sums(faces, values, n_vertices):
 def decimate(tris, max_triangles):
     """Simplify a triangle mesh (n, 3, 3) to at most `max_triangles` triangles.
 
-    Vertex clustering on a regular grid (Lindstrom, 2000): the vertices in each cell
-    of the grid are merged into one, placed where it best fits the planes of the
-    original triangles around it, so that flat faces and sharp edges stay sharp.
-    Vertices whose normals point in different directions are not merged, which keeps
-    apart the two sides of thin walls. The grid is made coarser until the mesh has
-    few enough triangles.
+    Uses topology-preserving quadric error metric (QEM) batch edge collapse
+    (Garland & Heckbert, 1997): edges are ranked by the squared distance of their
+    optimal collapse position to the planes of the adjacent triangles, and batches
+    of independent low-error edges that keep manifold topology and face orientation
+    are collapsed together. Sharp CAD edges and cutout rims stay crisp and closed.
 
     Returns vertices (m, 3) and faces (k, 3).
     """
     verts, faces = index_mesh(tris)
     if len(faces) <= max_triangles:
         return verts, faces
-    corners = verts[faces]
-    normals, areas = triangle_normals_areas(corners)
+
+    verts = verts.astype(np.float64, copy=True)
+    faces = faces.astype(np.int64, copy=True)
     n_verts = len(verts)
 
-    # main direction (one of +-x, +-y, +-z) of the area-weighted vertex normals
-    vertex_normals = _vertex_sums(faces, normals * areas[:, None], n_verts)
-    major = np.argmax(np.abs(vertex_normals), axis=1)
-    direction = 2 * major + (vertex_normals[np.arange(n_verts), major] > 0)
-
-    # Quadric error of the planes of the triangles around each vertex, stored as
-    # the 10 unique entries of a symmetric 4 x 4 matrix
+    # Unweighted plane quadrics (squared distance in mm^2 to each face plane) so
+    # small cutout faces carry equal plane weight to large CAD walls.
+    corners = verts[faces]
+    normals, areas = triangle_normals_areas(corners)
     plane = np.concatenate(
         [normals, -(normals * corners[:, 0]).sum(1, keepdims=True)], axis=1
     )
     upper = np.triu_indices(4)
-    face_quadrics = areas[:, None] * plane[:, upper[0]] * plane[:, upper[1]]
-    vertex_quadrics = _vertex_sums(faces, face_quadrics, n_verts)
+    valid = np.where(areas > 1e-10, 1.0, 0.0)
+    face_quadrics = valid[:, None] * plane[:, upper[0]] * plane[:, upper[1]]
+    quadrics = _vertex_sums(faces, face_quadrics, n_verts)
 
-    low = verts.min(0)
-    # a surface of area A cut by a grid of size h gives about 3 A / h^2 triangles
-    # (start finer than that: coarse meshes give fewer triangles)
-    cell = 0.6 * np.sqrt(3.0 * areas.sum() / max_triangles)
+    # Perpendicular wall quadrics along open boundary edges to preserve boundaries
+    e_raw = np.concatenate(
+        [faces[:, [0, 1]], faces[:, [1, 2]], faces[:, [2, 0]]], axis=0
+    )
+    e_face = np.tile(np.arange(len(faces)), 3)
+    e_key = np.minimum(e_raw[:, 0], e_raw[:, 1]) * n_verts + np.maximum(
+        e_raw[:, 0], e_raw[:, 1]
+    )
+    _, first_idx, counts = np.unique(e_key, return_index=True, return_counts=True)
+    bnd = counts == 1
+    if np.any(bnd):
+        bi = first_idx[bnd]
+        bu, bv = e_raw[bi, 0], e_raw[bi, 1]
+        bn = np.cross(normals[e_face[bi]], verts[bv] - verts[bu])
+        blen = np.linalg.norm(bn, axis=1, keepdims=True)
+        ok = blen[:, 0] > 1e-12
+        if np.any(ok):
+            bu, bv = bu[ok], bv[ok]
+            bn = bn[ok] / blen[ok]
+            bp = np.concatenate([bn, -(bn * verts[bu]).sum(1, keepdims=True)], axis=1)
+            bq = 10.0 * bp[:, upper[0]] * bp[:, upper[1]]
+            for j in range(10):
+                quadrics[:, j] += np.bincount(bu, bq[:, j], n_verts)
+                quadrics[:, j] += np.bincount(bv, bq[:, j], n_verts)
+
     for _ in range(100):
-        grid = np.floor((verts - low) / cell).astype(np.int64)
-        dims = grid.max(0) + 1
-        key = ((grid[:, 0] * dims[1] + grid[:, 1]) * dims[2] + grid[:, 2]) * 6
-        _, cluster = np.unique(key + direction, return_inverse=True)
-        cluster = cluster.reshape(-1)
-        new_faces = cluster[faces]
-        new_faces = new_faces[
-            (new_faces[:, 0] != new_faces[:, 1])
-            & (new_faces[:, 1] != new_faces[:, 2])
-            & (new_faces[:, 0] != new_faces[:, 2])
-        ]
-        # several triangles can collapse onto the same one
-        _, first = np.unique(np.sort(new_faces, axis=1), axis=0, return_index=True)
-        new_faces = new_faces[np.sort(first)]
-        if len(new_faces) <= max_triangles:
+        n_faces = len(faces)
+        if n_faces <= max_triangles:
             break
-        cell *= 1.15
 
-    n_clusters = cluster.max() + 1
-    count = np.bincount(cluster, minlength=n_clusters)[:, None]
-    mean = (
-        np.stack([np.bincount(cluster, verts[:, j], n_clusters) for j in range(3)], 1)
-        / count
-    )
-    quadric = np.stack(
-        [np.bincount(cluster, vertex_quadrics[:, j], n_clusters) for j in range(10)], 1
-    )
-    full = np.zeros((n_clusters, 4, 4))
-    full[:, upper[0], upper[1]] = quadric
-    full[:, upper[1], upper[0]] = quadric
-    a, b = full[:, :3, :3], full[:, :3, 3]
-    # The error x' A x + 2 b' x is smallest where A x = -b. Starting from the mean of
-    # the vertices, only move along the directions where the error changes (not
-    # along flat faces or sharp edges).
-    eigval, eigvec = np.linalg.eigh(a)
-    useful = eigval > 1e-3 * np.maximum(eigval[:, -1:], 1e-300)
-    residual = -(np.einsum("nij,nj->ni", a, mean) + b)
-    coeff = np.einsum("nji,nj->ni", eigvec, residual)
-    step = np.where(useful, coeff / np.where(useful, eigval, 1.0), 0.0)
-    position = mean + np.einsum("nij,nj->ni", eigvec, step)
-    far = ~(np.linalg.norm(position - mean, axis=1) <= cell)
-    position[far] = mean[far]
+        if n_verts > max(n_faces, 1000):
+            used, remapped = np.unique(faces, return_inverse=True)
+            if len(used) < 0.75 * n_verts:
+                verts = verts[used]
+                quadrics = quadrics[used]
+                faces = remapped.reshape(-1, 3)
+                n_verts = len(verts)
 
-    # Triangles that flipped over (they show as specks on translucent surfaces):
-    # move their vertices back to the mean of the merged vertices, and drop the
-    # triangles that are still flipped.
-    cluster_normals = np.stack(
-        [np.bincount(cluster, vertex_normals[:, j], n_clusters) for j in range(3)], 1
-    )
-    expected = cluster_normals[new_faces].sum(1)
-    for attempt in range(4):
-        normals = np.cross(
-            position[new_faces[:, 1]] - position[new_faces[:, 0]],
-            position[new_faces[:, 2]] - position[new_faces[:, 0]],
+        # Unique undirected edges via packed 1D keys
+        e0 = np.concatenate([faces[:, 0], faces[:, 1], faces[:, 2]])
+        e1 = np.concatenate([faces[:, 1], faces[:, 2], faces[:, 0]])
+        lo = np.minimum(e0, e1)
+        hi = np.maximum(e0, e1)
+        keys, e_counts = np.unique(lo * n_verts + hi, return_counts=True)
+        u = keys // n_verts
+        v = keys - u * n_verts
+
+        # Optimal collapse point x* solving A x = -b (3x3 symmetric Cramer's rule)
+        q_sum = quadrics[u] + quadrics[v]
+        a00, a01, a02, b0 = q_sum[:, 0], q_sum[:, 1], q_sum[:, 2], q_sum[:, 3]
+        a11, a12, b1 = q_sum[:, 4], q_sum[:, 5], q_sum[:, 6]
+        a22, b2, c = q_sum[:, 7], q_sum[:, 8], q_sum[:, 9]
+
+        c00 = a11 * a22 - a12 * a12
+        c01 = a02 * a12 - a01 * a22
+        c02 = a01 * a12 - a02 * a11
+        c11 = a00 * a22 - a02 * a02
+        c12 = a01 * a02 - a00 * a12
+        c22 = a00 * a11 - a01 * a01
+        det = a00 * c00 + a01 * c01 + a02 * c02
+
+        trace = a00 + a11 + a22
+        good_det = np.abs(det) > 1e-6 * np.maximum(trace**3, 1e-30)
+        safe_det = np.where(good_det, det, 1.0)
+        x_opt = np.stack(
+            [
+                -(c00 * b0 + c01 * b1 + c02 * b2) / safe_det,
+                -(c01 * b0 + c11 * b1 + c12 * b2) / safe_det,
+                -(c02 * b0 + c12 * b1 + c22 * b2) / safe_det,
+            ],
+            axis=1,
         )
-        flipped = ~((normals * expected).sum(1) > 0)
-        if not flipped.any():
-            break
-        if attempt == 3:
-            new_faces = new_faces[~flipped]
-            break
-        moved = np.unique(new_faces[flipped])
-        position[moved] = mean[moved]
 
-    used, new_faces = np.unique(new_faces, return_inverse=True)
-    return position[used], new_faces.reshape(-1, 3)
+        vu, vv = verts[u], verts[v]
+        vm = 0.5 * (vu + vv)
+        edge_len_sq = np.sum((vv - vu) ** 2, axis=1)
+        too_far = np.sum((x_opt - vm) ** 2, axis=1) > np.maximum(edge_len_sq, 1e-12)
+        use_opt = good_det & ~too_far
+
+        def _eval_q(p):
+            px, py, pz = p[:, 0], p[:, 1], p[:, 2]
+            return (
+                a00 * px * px
+                + a11 * py * py
+                + a22 * pz * pz
+                + 2.0 * (a01 * px * py + a02 * px * pz + a12 * py * pz)
+                + 2.0 * (b0 * px + b1 * py + b2 * pz)
+                + c
+            )
+
+        all_err = np.stack(
+            [
+                np.where(use_opt, _eval_q(x_opt), np.inf),
+                _eval_q(vm),
+                _eval_q(vu),
+                _eval_q(vv),
+            ],
+            axis=1,
+        )
+        best_choice = np.argmin(all_err, axis=1)
+        best_cost = np.maximum(all_err[np.arange(len(u)), best_choice], 0.0)
+        best_pos = np.where(
+            (best_choice == 0)[:, None],
+            x_opt,
+            np.where(
+                (best_choice == 1)[:, None],
+                vm,
+                np.where((best_choice == 2)[:, None], vu, vv),
+            ),
+        )
+        # Tiny length tie-breaker collapses shorter edges first on flat regions
+        score = np.where(e_counts > 2, np.inf, best_cost + 1e-8 * edge_len_sq)
+
+        target_collapses = max(1, (n_faces - max_triangles + 1) // 2)
+        max_try = min(len(score), max(target_collapses * 3, 2000))
+        if max_try < len(score):
+            cand = np.argpartition(score, max_try - 1)[:max_try]
+            cand = cand[np.argsort(score[cand])]
+        else:
+            cand = np.argsort(score)
+
+        # Vertex -> incident faces CSR index
+        f_verts = faces.reshape(-1)
+        f_ids = np.repeat(np.arange(n_faces, dtype=np.int64), 3)
+        v_order = np.argsort(f_verts, kind="mergesort")
+        v_sorted = f_verts[v_order]
+        f_sorted = f_ids[v_order].tolist()
+        counts_v = np.bincount(v_sorted, minlength=n_verts)
+        v_ends = np.cumsum(counts_v).tolist()
+        v_starts = [0] + v_ends[:-1]
+
+        fc = verts[faces]
+        fn_raw = np.cross(fc[:, 1] - fc[:, 0], fc[:, 2] - fc[:, 0])
+        fn_len = np.linalg.norm(fn_raw, axis=1)
+        fn_unit = np.divide(
+            fn_raw,
+            fn_len[:, None],
+            out=np.zeros_like(fn_raw),
+            where=fn_len[:, None] > 1e-12,
+        )
+
+        bnd_edge_mask = e_counts != 2
+        is_bnd_vert = np.zeros(n_verts, dtype=bool)
+        if np.any(bnd_edge_mask):
+            is_bnd_vert[u[bnd_edge_mask]] = True
+            is_bnd_vert[v[bnd_edge_mask]] = True
+
+        faces_list = faces.tolist()
+        verts_list = verts.tolist()
+        fn_list = fn_unit.tolist()
+        fn_ok = (fn_len > 1e-12).tolist()
+        bnd_v_list = is_bnd_vert.tolist()
+        locked = [False] * n_verts
+
+        selected_u, selected_v, selected_pos = [], [], []
+        for a, b, (px, py, pz), ec in zip(
+            u[cand].tolist(),
+            v[cand].tolist(),
+            best_pos[cand].tolist(),
+            e_counts[cand].tolist(),
+        ):
+            if len(selected_u) >= target_collapses or ec > 2:
+                break
+            if locked[a] or locked[b]:
+                continue
+            if ec == 2 and bnd_v_list[a] and bnd_v_list[b]:
+                continue
+
+            fa = f_sorted[v_starts[a] : v_ends[a]]
+            fb = f_sorted[v_starts[b] : v_ends[b]]
+
+            # Link condition prevents creating non-manifold edges or pinching handles
+            na = set()
+            for fi in fa:
+                t0, t1, t2 = faces_list[fi]
+                na.add(t0)
+                na.add(t1)
+                na.add(t2)
+            na.discard(a)
+            na.discard(b)
+            nb = set()
+            for fi in fb:
+                t0, t1, t2 = faces_list[fi]
+                nb.add(t0)
+                nb.add(t1)
+                nb.add(t2)
+            nb.discard(a)
+            nb.discard(b)
+            if len(na & nb) != ec:
+                continue
+
+            # Reject collapses that flip or severely fold any surviving incident face
+            bad = False
+            for src, flist, other in ((a, fa, b), (b, fb, a)):
+                for fi in flist:
+                    t0, t1, t2 = faces_list[fi]
+                    if t0 == other or t1 == other or t2 == other or not fn_ok[fi]:
+                        continue
+                    p0 = (px, py, pz) if t0 == src else verts_list[t0]
+                    p1 = (px, py, pz) if t1 == src else verts_list[t1]
+                    p2 = (px, py, pz) if t2 == src else verts_list[t2]
+                    ux, uy, uz = p1[0] - p0[0], p1[1] - p0[1], p1[2] - p0[2]
+                    vx_, vy_, vz_ = p2[0] - p0[0], p2[1] - p0[1], p2[2] - p0[2]
+                    nx = uy * vz_ - uz * vy_
+                    ny = uz * vx_ - ux * vz_
+                    nz = ux * vy_ - uy * vx_
+                    n2 = nx * nx + ny * ny + nz * nz
+                    if n2 <= 1e-24:
+                        bad = True
+                        break
+                    ox, oy, oz = fn_list[fi]
+                    dot = nx * ox + ny * oy + nz * oz
+                    if dot <= 0.0 or dot * dot <= 0.04 * n2:
+                        bad = True
+                        break
+                if bad:
+                    break
+            if bad:
+                continue
+
+            locked[a] = True
+            locked[b] = True
+            for wv in na:
+                locked[wv] = True
+            for wv in nb:
+                locked[wv] = True
+            selected_u.append(a)
+            selected_v.append(b)
+            selected_pos.append((px, py, pz))
+
+        if not selected_u:
+            break
+
+        su = np.array(selected_u, dtype=np.int64)
+        sv = np.array(selected_v, dtype=np.int64)
+        verts[su] = np.array(selected_pos, dtype=np.float64)
+        quadrics[su] += quadrics[sv]
+        remap = np.arange(n_verts, dtype=np.int64)
+        remap[sv] = su
+        faces = remap[faces]
+        keep = (
+            (faces[:, 0] != faces[:, 1])
+            & (faces[:, 1] != faces[:, 2])
+            & (faces[:, 0] != faces[:, 2])
+        )
+        faces = faces[keep]
+
+    used, new_faces = np.unique(faces, return_inverse=True)
+    return verts[used], new_faces.reshape(-1, 3)
 
 
 def _hex_to_rgb(color):
@@ -1016,8 +1192,6 @@ void main() {
   if (dot(face, eye) < 0.0) face = -face;
   vec3 n = normalize(vNormal);
   if (dot(n, face) < 0.0) n = -n;
-  // smooth shading, except at sharp edges
-  if (dot(n, face) < 0.7) n = face;
   vec3 light = normalize(vec3(0.25, 0.35, 1.0));
   float diffuse = max(dot(n, light), 0.0);
   float shine = pow(max(dot(reflect(-light, n), eye), 0.0), 40.0);
@@ -1047,40 +1221,76 @@ void main() {
     for (let i = 0; i < text.length; i++) packed[i] = text.charCodeAt(i);
     const stream = new Blob([packed]).stream().pipeThrough(new DecompressionStream("gzip"));
     const raw = await new Response(stream).arrayBuffer();
-    const nIndex = 3 * mesh.faces, nVerts = mesh.vertices;
+    const nFaces = mesh.faces, nIndex = 3 * nFaces, nVerts = mesh.vertices;
     const delta = new Int32Array(raw, 0, nIndex);
     const index = new Uint32Array(nIndex);
     for (let i = 0, last = 0; i < nIndex; i++) index[i] = last += delta[i];
     const grid = new Uint16Array(raw, 4 * nIndex, 3 * nVerts);
-    const position = new Float32Array(3 * nVerts);
+    const pos = new Float32Array(3 * nVerts);
     for (let i = 0; i < 3 * nVerts; i++) {
-      position[i] = mesh.offset[i % 3] + grid[i] * mesh.scale[i % 3];
+      pos[i] = mesh.offset[i % 3] + grid[i] * mesh.scale[i % 3];
     }
-    const colors = mesh.colors ? new Uint8Array(raw, 4 * nIndex + 6 * nVerts, 3 * nVerts) : null;
-    // area-weighted vertex normals
-    const normal = new Float32Array(3 * nVerts);
-    for (let f = 0; f < nIndex; f += 3) {
-      const a = 3 * index[f], b = 3 * index[f + 1], c = 3 * index[f + 2];
-      const u = [position[b] - position[a], position[b + 1] - position[a + 1], position[b + 2] - position[a + 2]];
-      const v = [position[c] - position[a], position[c + 1] - position[a + 1], position[c + 2] - position[a + 2]];
-      const n = cross(u, v);
-      for (const k of [a, b, c]) {
-        normal[k] += n[0];
-        normal[k + 1] += n[1];
-        normal[k + 2] += n[2];
-      }
-    }
-    for (let i = 0; i < 3 * nVerts; i += 3) {
-      const length = Math.hypot(normal[i], normal[i + 1], normal[i + 2]);
-      if (length > 0) {
-        normal[i] /= length;
-        normal[i + 1] /= length;
-        normal[i + 2] /= length;
+    const col = mesh.colors ? new Uint8Array(raw, 4 * nIndex + 6 * nVerts, 3 * nVerts) : null;
+    // Angle-weighted auto-smooth normals: blend only across incident faces within
+    // ~37 deg of the corner's face normal (cos > 0.8), so sharp CAD edges stay crisp.
+    const fn = new Float32Array(3 * nFaces);
+    const ang = new Float32Array(nIndex);
+    const head = new Int32Array(nVerts).fill(-1);
+    const next = new Int32Array(nIndex);
+    const cornerAngle = (ux, uy, uz, vx, vy, vz, lu, lv) => {
+      if (lu === 0 || lv === 0) return 0;
+      const c = (ux * vx + uy * vy + uz * vz) / (lu * lv);
+      return Math.acos(Math.max(-1, Math.min(1, c)));
+    };
+    for (let f = 0; f < nFaces; f++) {
+      const k = 3 * f;
+      const ia = index[k], ib = index[k + 1], ic = index[k + 2];
+      next[k] = head[ia]; head[ia] = k;
+      next[k + 1] = head[ib]; head[ib] = k + 1;
+      next[k + 2] = head[ic]; head[ic] = k + 2;
+      const a = 3 * ia, b = 3 * ib, c = 3 * ic;
+      const abx = pos[b] - pos[a], aby = pos[b + 1] - pos[a + 1], abz = pos[b + 2] - pos[a + 2];
+      const acx = pos[c] - pos[a], acy = pos[c + 1] - pos[a + 1], acz = pos[c + 2] - pos[a + 2];
+      const bcx = pos[c] - pos[b], bcy = pos[c + 1] - pos[b + 1], bcz = pos[c + 2] - pos[b + 2];
+      const nx = aby * acz - abz * acy, ny = abz * acx - abx * acz, nz = abx * acy - aby * acx;
+      const nl = Math.hypot(nx, ny, nz);
+      if (nl > 0) {
+        fn[k] = nx / nl; fn[k + 1] = ny / nl; fn[k + 2] = nz / nl;
       } else {
-        normal[i + 2] = 1;
+        fn[k + 2] = 1;
+      }
+      const lab = Math.hypot(abx, aby, abz), lac = Math.hypot(acx, acy, acz), lbc = Math.hypot(bcx, bcy, bcz);
+      ang[k] = cornerAngle(abx, aby, abz, acx, acy, acz, lab, lac);
+      ang[k + 1] = cornerAngle(-abx, -aby, -abz, bcx, bcy, bcz, lab, lbc);
+      ang[k + 2] = cornerAngle(-acx, -acy, -acz, -bcx, -bcy, -bcz, lac, lbc);
+    }
+    const position = new Float32Array(3 * nIndex);
+    const normal = new Float32Array(3 * nIndex);
+    const colors = col ? new Uint8Array(3 * nIndex) : null;
+    for (let k = 0; k < nIndex; k++) {
+      const v = index[k], v3 = 3 * v, k3 = 3 * k, f3 = 3 * ((k / 3) | 0);
+      position[k3] = pos[v3]; position[k3 + 1] = pos[v3 + 1]; position[k3 + 2] = pos[v3 + 2];
+      if (colors) {
+        colors[k3] = col[v3]; colors[k3 + 1] = col[v3 + 1]; colors[k3 + 2] = col[v3 + 2];
+      }
+      const fx = fn[f3], fy = fn[f3 + 1], fz = fn[f3 + 2];
+      let nx = 0, ny = 0, nz = 0;
+      for (let j = head[v]; j >= 0; j = next[j]) {
+        const g3 = 3 * ((j / 3) | 0);
+        const gx = fn[g3], gy = fn[g3 + 1], gz = fn[g3 + 2];
+        if (fx * gx + fy * gy + fz * gz > 0.8) {
+          const w = ang[j];
+          nx += gx * w; ny += gy * w; nz += gz * w;
+        }
+      }
+      const nl = Math.hypot(nx, ny, nz);
+      if (nl > 0) {
+        normal[k3] = nx / nl; normal[k3 + 1] = ny / nl; normal[k3 + 2] = nz / nl;
+      } else {
+        normal[k3] = fx; normal[k3 + 1] = fy; normal[k3 + 2] = fz;
       }
     }
-    return { index, position, normal, colors };
+    return { count: nIndex, position, normal, colors };
   }
 
   function program(gl) {
@@ -1130,11 +1340,9 @@ void main() {
       buffer(loc.position, mesh.position, gl.FLOAT, false);
       buffer(loc.normal, mesh.normal, gl.FLOAT, false);
       if (mesh.colors) buffer(loc.color, mesh.colors, gl.UNSIGNED_BYTE, true);
-      gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, gl.createBuffer());
-      gl.bufferData(gl.ELEMENT_ARRAY_BUFFER, mesh.index, gl.STATIC_DRAW);
       gl.bindVertexArray(null);
       layers.push({
-        spec, vao, count: mesh.index.length, tint: hexColor(spec.color),
+        spec, vao, count: mesh.count, tint: hexColor(spec.color),
         visible: spec.visible !== false, useColors: false,
       });
     }
@@ -1207,7 +1415,7 @@ void main() {
           gl.uniform1f(uniform("alpha"), layer.spec.opacity);
           gl.uniform1f(uniform("useColors"), layer.useColors ? 1 : 0);
           gl.bindVertexArray(layer.vao);
-          gl.drawElements(gl.TRIANGLES, layer.count, gl.UNSIGNED_INT, 0);
+          gl.drawArrays(gl.TRIANGLES, 0, layer.count);
         }
       }
       gl.bindVertexArray(null);
