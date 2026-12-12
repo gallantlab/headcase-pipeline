@@ -33,6 +33,7 @@ python make_headcase.py --help
 Together with the headcase, the pipeline stores a QC report next to the output file (for example, `Headcase_qc.html`). **Open the report in a browser before printing the headcase.** The report shows
 
 - the head model inside the headcase from six directions and on three slices, to check that the head is oriented correctly;
+- interactive 3D views of the head model inside the headcase and of the generated parts, which can be rotated with the mouse. The parts are shown put back together around the head (with a slider to move them apart), so that the cuts and the imprint of the head can be checked. The report is a single file and the 3D views run in the browser, so no server or internet connection is needed (a recent browser with WebGL 2 is required). The models in the 3D views are simplified to keep the report small;
 - the thickness of the headcase around the head, with the parts of the head that stick out of the headcase highlighted in red;
 - the approximate size of the head (circumference, breadth, length), to be compared with a tape measure or caliper measurement of the participant. A large difference means that the scale of the 3D scan is wrong;
 - the alignment score, and a list of warnings if any of the automatic checks fails.
