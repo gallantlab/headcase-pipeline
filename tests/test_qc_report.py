@@ -112,6 +112,72 @@ def test_encode_mesh_roundtrip():
     assert qc_report.decode_mesh(qc_report.encode_mesh(verts, faces))[2] is None
 
 
+def _blender_parts(case_tris, nparts):
+    """Parts of the headcase block (not carved), turned and moved like Blender does."""
+    # angle of the rotation around -x (about the center of the cube) and extra
+    # translation along z of each part, as in blender_code.py
+    moves = {
+        2: dict(front=(np.pi / 2, 0), back=(np.pi / 2, 0)),
+        4: dict(
+            front_bottom=(np.pi / 2, 0), back_bottom=(np.pi / 2, 200),
+            front_top=(0, 0), back_top=(np.pi, 0),
+        ),
+    }[nparts]
+    parts, truth = {}, {}
+    for name, (angle, shift) in moves.items():
+        center, half = qc_report.PART_CUBES[name]
+        inside = np.all(np.abs(case_tris.mean(1) - center) < half, axis=1)
+        tris = case_tris[inside].reshape(-1, 3)
+        c, s = np.cos(-angle), np.sin(-angle)
+        rotation = np.array([[1, 0, 0], [0, c, -s], [0, s, c]])
+        moved = (tris - center) @ rotation.T + center + [0, 0, shift]
+        parts[name + ".stl"] = moved.reshape(-1, 3, 3)
+        truth[name + ".stl"] = tris.reshape(-1, 3, 3)
+    return parts, truth
+
+
+@pytest.mark.parametrize("nparts", [2, 4])
+def test_place_part(nparts):
+    rng = np.random.RandomState(0)
+    case_tris = qc_report.read_stl(CASE)
+    case_points = qc_report.sample_surface(case_tris, 600000, rng)[0]
+    parts, truth = _blender_parts(case_tris, nparts)
+    for name, tris in parts.items():
+        points = qc_report.sample_surface(tris, 100000, rng)[0]
+        rotation, translation = qc_report.place_part(name, points, case_points)
+        placed = tris.reshape(-1, 3) @ rotation.T + translation
+        np.testing.assert_allclose(placed, truth[name].reshape(-1, 3), atol=1.0)
+    # unknown parts and parts that are not cut from this headcase are not placed
+    points = qc_report.sample_surface(fake_head(), 100000, rng)[0]
+    assert qc_report.place_part("front.stl", points, case_points) is None
+    assert qc_report.place_part("custom.stl", points, case_points) is None
+
+
+def test_parts_viewer_assembled():
+    rng = np.random.RandomState(0)
+    case_tris = qc_report.read_stl(CASE)
+    case_points = qc_report.sample_surface(case_tris, 600000, rng)[0]
+    parts, truth = _blender_parts(case_tris, 4)
+    head = qc_report.index_mesh(fake_head())
+    html, assembled = qc_report.parts_viewer_html(
+        parts, rng, case_points=case_points, head=head, center=np.zeros(3)
+    )
+    assert assembled
+    config = _viewer_config(html, "viewer-parts")
+    assert not config["exclusive"] and config["explode"]["distance"] > 0
+    assert [layer["name"] for layer in config["layers"]] == ["Head model"] + list(parts)
+    for layer in config["layers"][1:]:
+        verts, faces, _ = qc_report.decode_mesh(layer["mesh"])
+        # the parts are shown where they were cut from the headcase
+        original = truth[layer["name"]].reshape(-1, 3)
+        np.testing.assert_allclose(verts.min(0), original.min(0), atol=1.5)
+        np.testing.assert_allclose(verts.max(0), original.max(0), atol=1.5)
+        assert np.linalg.norm(layer["explode"]) == pytest.approx(1)
+    # without the headcase block, the parts are shown as they will be printed
+    html, assembled = qc_report.parts_viewer_html(parts, rng)
+    assert not assembled and _viewer_config(html, "viewer-parts")["exclusive"]
+
+
 def _viewer_config(text, element_id):
     match = re.search(
         r"<script type='application/json' id='{}-data'>(.*?)</script>".format(element_id),

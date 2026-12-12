@@ -40,7 +40,9 @@ BOTTOM_MARGIN = 40.0  # mm, ignore this much above the bottom (the neck exits th
 PLAUSIBLE = dict(circumference=(480, 660), breadth=(125, 185), length=(160, 230))
 # Interactive 3D views: the models are simplified to at most this many triangles,
 # to keep the size of the report small (about 1 MB per 100,000 triangles).
-VIEWER_TRIANGLES = dict(head=60000, case=15000, customizations=5000, part=25000)
+VIEWER_TRIANGLES = dict(
+    head=60000, head_with_parts=20000, case=15000, customizations=5000, part=25000
+)
 
 # name -> (image right, image up, towards the viewer)
 VIEWS = {
@@ -539,6 +541,85 @@ PART_ORIENTATIONS = dict(
     front_top=((0, 1, 0), (0, 0, 1), (0, -1, 0)),
     back_top=((0, -1, 0), (0, 0, -1), (0, 1, 0)),
 )
+# The cubes that cut the parts out of the headcase block (center and half-size, see
+# blender_code.py), in the coordinates of the headcase.
+PART_CUBES = dict(
+    front=((0, 0, 200), 199.9),
+    back=((0, 0, -200), 199.9),
+    front_bottom=((0, -20, 100), 99.9),
+    back_bottom=((0, -20, -100), 99.9),
+    front_top=((0, 180, 100), 99.9),
+    back_top=((0, 180, -100), 99.9),
+)
+# A different color for every part in the 3D view of the assembled parts
+PART_COLORS = dict(
+    front=BLUE,
+    back="#0aa39a",
+    front_bottom=BLUE,
+    back_bottom="#0aa39a",
+    front_top="#8d5bd6",
+    back_top="#f2a20c",
+)
+
+
+def place_part(name, points, case_points, case_tree=None):
+    """Rigid transform that puts a part back where it was cut from the headcase.
+
+    Blender turns the parts to lay them flat for printing (`PART_ORIENTATIONS`) and
+    moves some of them. The rotation is undone exactly. The translation is first
+    found by matching the extent of the part with the region of the headcase block
+    that it was cut from (`PART_CUBES`), then refined by fitting the outer surface
+    of the part, which is the surface of the block, to `case_points` (surface
+    samples of the headcase block).
+
+    Parameters
+    ----------
+    name : str
+        Name of the part file (for example ``front.stl``).
+    points : array (n, 3)
+        Surface samples of the part, in the coordinates of the part file.
+
+    Returns
+    -------
+    (rotation, translation), such that ``points @ rotation.T + translation`` are the
+    points in the coordinates of the headcase, or None if the part is unknown or
+    does not fit the headcase block.
+    """
+    key = os.path.splitext(os.path.basename(name))[0]
+    if key not in PART_ORIENTATIONS or key not in PART_CUBES:
+        return None
+    head_up, head_front, _ = PART_ORIENTATIONS[key]
+    up, front = np.array(head_up, dtype=float), np.array(head_front, dtype=float)
+    # the columns are the directions of x, y, z of the headcase in the part file
+    rotation = np.column_stack([np.cross(up, front), up, front]).T
+    rotated = points @ rotation.T
+
+    cube_center, half = np.array(PART_CUBES[key][0], dtype=float), PART_CUBES[key][1]
+    # the surface of the block inside the cube is the outer surface of the part
+    in_cube = np.all(np.abs(case_points - cube_center) < half, axis=1)
+    if in_cube.sum() < 1000:
+        return None
+    # robust extents: ignore stray tiny components
+    low = np.percentile(case_points[in_cube], 0.01, axis=0)
+    high = np.percentile(case_points[in_cube], 99.99, axis=0)
+    part_low = np.percentile(rotated, 0.01, axis=0)
+    part_high = np.percentile(rotated, 99.99, axis=0)
+    start = (low + high) / 2 - (part_low + part_high) / 2
+
+    tree = case_tree if case_tree is not None else cKDTree(case_points)
+    subset = rotated[:: max(1, len(rotated) // 20000)]
+    translation = start.copy()
+    for threshold in (10.0, 5.0, 3.0, 2.0, 2.0, 1.5, 1.5, 1.5):
+        moved = subset + translation
+        dist, index = tree.query(moved, workers=-1)
+        close = dist < threshold
+        if close.sum() < 100:
+            return None
+        translation += (case_points[index[close]] - moved[close]).mean(0)
+    dist = tree.query(subset + translation, workers=-1)[0]
+    if np.mean(dist < 1.0) < 0.2 or np.linalg.norm(translation - start) > 20.0:
+        return None
+    return rotation, translation
 
 
 def part_view(name, points):
@@ -733,16 +814,23 @@ def _viewer_view(center, radius, right, up, toward, presets, turn=30.0, tilt=15.
     )
 
 
-def viewer_html(element_id, layers, view=None, exclusive=False, legend=None):
+def viewer_html(
+    element_id, layers, view=None, exclusive=False, legend=None, explode=None
+):
     """HTML of an interactive 3D view (needs VIEWER_JS in the page).
 
     `layers` is a list of dicts with the name, color, opacity and mesh (from
     `encode_mesh`) of each model; optional keys: `visible` (bool) and
     `colors_label` (label of the checkbox that shows the colors of the mesh). With
     `exclusive`, one layer is shown at a time and every layer has its own `view`
-    (from `_viewer_view`); otherwise all layers share `view`.
+    (from `_viewer_view`); otherwise all layers share `view`. With `explode`
+    (dict with the `label` of a slider, the `distance` in mm at the end of the
+    slider, and its `start` between 0 and 1), the layers that have an `explode`
+    direction are moved along it by the slider.
     """
-    config = dict(layers=layers, view=view, exclusive=exclusive, legend=legend)
+    config = dict(
+        layers=layers, view=view, exclusive=exclusive, legend=legend, explode=explode
+    )
     # "<" is escaped so that no text in the data can end the script element
     data = json.dumps(config, separators=(",", ":")).replace("<", "\\u003c")
     return (
@@ -755,16 +843,17 @@ def viewer_html(element_id, layers, view=None, exclusive=False, legend=None):
     ).format(id=element_id, data=data)
 
 
-def scene_viewer_html(head_tris, case_tris, custom_tris, center, head_colors=None):
+def scene_viewer_html(head, case_tris, custom_tris, center, head_colors=None):
     """Interactive 3D view of the head model inside the headcase.
 
-    `head_colors` is None or a function that maps vertices (n, 3) of the head model
-    to RGB colors (n, 3) showing the wall thickness.
+    `head` is the decimated head model (vertices, faces). `head_colors` is None or a
+    function that maps vertices (n, 3) of the head model to RGB colors (n, 3)
+    showing the wall thickness.
     """
     layers = []
     # robust extent of the models: ignore stray tiny components
     extent = []
-    verts, faces = decimate(head_tris, VIEWER_TRIANGLES["head"])
+    verts, faces = head
     extent.append(np.percentile(np.linalg.norm(verts - center, axis=1), 99.9))
     layers.append(
         dict(
@@ -811,12 +900,31 @@ def scene_viewer_html(head_tris, case_tris, custom_tris, center, head_colors=Non
     return viewer_html("viewer-headcase", layers, view=view, legend=legend)
 
 
-def parts_viewer_html(parts_tris, rng):
-    """Interactive 3D view of the generated parts, one at a time."""
+def parts_viewer_html(parts_tris, rng, case_points=None, head=None, center=None):
+    """Interactive 3D view of the generated parts.
+
+    When all the parts can be put back where they were cut from the headcase block
+    (`place_part`, needs `case_points`: surface samples of the block), they are
+    shown assembled around the head model (`head`: decimated vertices and faces),
+    with a slider that moves them apart. Otherwise, they are shown one at a time, as
+    they will be printed.
+
+    Returns the HTML and whether the parts are assembled.
+    """
+    samples = {
+        name: sample_surface(tris, 200000, rng)[0] for name, tris in parts_tris.items()
+    }
+    placed = {}
+    if case_points is not None and center is not None:
+        tree = cKDTree(case_points)
+        for name, points in samples.items():
+            placed[name] = place_part(name, points, case_points, tree)
+    if placed and all(p is not None for p in placed.values()):
+        return _assembled_parts_html(parts_tris, placed, head, center), True
+
     layers = []
     for name, tris in parts_tris.items():
-        points = sample_surface(tris, 200000, rng)[0]
-        center, extent, up, near = part_view(name, points)
+        part_center, extent, up, near = part_view(name, samples[name])
         right = np.cross(up, near)
         presets = {"Carved side": (right, up, near), "Outside": (-right, up, -near)}
         verts, faces = decimate(tris, VIEWER_TRIANGLES["part"])
@@ -827,12 +935,55 @@ def parts_viewer_html(parts_tris, rng):
                 opacity=1.0,
                 mesh=encode_mesh(verts, faces),
                 view=_viewer_view(
-                    center, 0.5 * np.linalg.norm(extent), right, up, near, presets,
-                    turn=25.0, tilt=20.0,
+                    part_center, 0.5 * np.linalg.norm(extent), right, up, near,
+                    presets, turn=25.0, tilt=20.0,
                 ),
             )
         )
-    return viewer_html("viewer-parts", layers, exclusive=True)
+    return viewer_html("viewer-parts", layers, exclusive=True), False
+
+
+def _assembled_parts_html(parts_tris, placed, head, center):
+    layers, part_centers, extent = [], [], []
+    for name, tris in parts_tris.items():
+        rotation, translation = placed[name]
+        verts, faces = decimate(tris, VIEWER_TRIANGLES["part"])
+        verts = verts @ rotation.T + translation
+        part_centers.append((verts.min(0) + verts.max(0)) / 2)
+        extent.append(np.percentile(np.linalg.norm(verts - center, axis=1), 99.5))
+        key = os.path.splitext(os.path.basename(name))[0]
+        layers.append(
+            dict(
+                name=name,
+                color=PART_COLORS.get(key, BLUE),
+                opacity=1.0,
+                mesh=encode_mesh(verts, faces),
+            )
+        )
+    # each part moves away from the middle of the headcase when separated
+    middle = np.mean(part_centers, axis=0)
+    for layer, part_center in zip(layers, part_centers):
+        direction = part_center - middle
+        direction /= max(np.linalg.norm(direction), 1e-9)
+        layer["explode"] = [float(x) for x in direction]
+    if head is not None:
+        layers.insert(
+            0,
+            dict(
+                name="Head model",
+                color="#b9b9b9",
+                opacity=1.0,
+                mesh=encode_mesh(*head),
+            ),
+        )
+    radius = max(extent)
+    view = _viewer_view(center, 1.3 * radius, *VIEWS["Front"], presets=VIEWS)
+    return viewer_html(
+        "viewer-parts",
+        layers,
+        view=view,
+        explode=dict(label="Separate the parts", distance=0.6 * radius, start=0.4),
+    )
 
 
 # Interactive 3D views (WebGL 2), drawn in the browser: no server is needed. The
@@ -843,10 +994,11 @@ VIEWER_JS = r"""
   const FOV = (30 * Math.PI) / 180;
   const VERTEX = `#version 300 es
 uniform mat4 modelView, projection;
+uniform vec3 offset;
 in vec3 position, normal, color;
 out vec3 vPosition, vNormal, vColor;
 void main() {
-  vec4 p = modelView * vec4(position, 1.0);
+  vec4 p = modelView * vec4(position + offset, 1.0);
   vPosition = p.xyz;
   vNormal = mat3(modelView) * normal;
   vColor = color;
@@ -988,6 +1140,7 @@ void main() {
     }
 
     let active = 0;  // the layer shown, when one layer is shown at a time
+    let separation = config.explode ? config.explode.start : 0;
     const view = () => (config.exclusive ? layers[active].spec.view : config.view);
     const camera = {};
     let pending = false;
@@ -1047,6 +1200,9 @@ void main() {
           } else {
             gl.disable(gl.BLEND);
           }
+          const away = layer.spec.explode || [0, 0, 0];
+          const shift = config.explode ? separation * config.explode.distance : 0;
+          gl.uniform3fv(uniform("offset"), scale(away, shift));
           gl.uniform3fv(uniform("tint"), layer.tint);
           gl.uniform1f(uniform("alpha"), layer.spec.opacity);
           gl.uniform1f(uniform("useColors"), layer.useColors ? 1 : 0);
@@ -1130,7 +1286,8 @@ void main() {
           layer.visible = box.checked;
           redraw();
         });
-        bar.append(element("label", {}, [box, " " + layer.spec.name]));
+        const swatch = element("span", { className: "viewer-swatch", style: "background: " + layer.spec.color });
+        bar.append(element("label", {}, [box, " ", swatch, layer.spec.name]));
       }
     }
     for (const layer of layers) {
@@ -1142,6 +1299,16 @@ void main() {
         redraw();
       });
       bar.append(element("label", {}, [box, " " + layer.spec.colors_label]));
+    }
+    if (config.explode) {
+      const slider = element("input", {
+        type: "range", min: 0, max: 100, value: Math.round(100 * separation),
+      });
+      slider.addEventListener("input", () => {
+        separation = Number(slider.value) / 100;
+        redraw();
+      });
+      bar.append(element("label", {}, [config.explode.label + " ", slider]));
     }
     bar.append(presets);
     bar.append(element("span", {
@@ -1215,6 +1382,7 @@ code { background: #efefef; padding: 1px 4px; border-radius: 3px; }
 .viewer-swatch { display: inline-block; width: 10px; height: 10px; margin-left: 12px;
   border-radius: 2px; }
 .viewer-bar label { white-space: nowrap; }
+.viewer-bar .viewer-swatch { margin: 0 5px 0 2px; }
 .viewer-presets { display: inline-flex; flex-wrap: wrap; align-items: center;
   gap: 4px; }
 .viewer-bar button, .viewer-bar select { font: inherit; font-size: 13px;
@@ -1435,11 +1603,18 @@ def write_qc_report(
             return wall_colors(wall[index], poke[index])
 
         try:
+            head_mesh = decimate(head_tris, VIEWER_TRIANGLES["head"])
             viewers["scene"] = scene_viewer_html(
-                head_tris, case_tris, custom_tris, center, head_colors
+                head_mesh, case_tris, custom_tris, center, head_colors
             )
             if parts_tris:
-                viewers["parts"] = parts_viewer_html(parts_tris, rng)
+                viewers["parts"], viewers["assembled"] = parts_viewer_html(
+                    parts_tris,
+                    rng,
+                    case_points=case[0],
+                    head=decimate(head_tris, VIEWER_TRIANGLES["head_with_parts"]),
+                    center=center,
+                )
         except Exception as e:
             print("Cannot add the 3D views to the report: {!r}".format(e), file=sys.stderr)
             viewers = {}
@@ -1540,9 +1715,19 @@ def write_qc_report(
 
     if "parts" in viewers:
         out.append("<h2>Parts in 3D</h2>" + viewers["parts"])
-        out.append(
-            "<p class='note'>Simplified models of the parts, one at a time.</p>"
-        )
+        if viewers["assembled"]:
+            note = (
+                "Simplified models of the parts, put back where they were cut from "
+                "the headcase (the top of the head up, the face to the front), "
+                "around the head model. Use the slider to move the parts apart, and "
+                "the checkboxes to hide them."
+            )
+        else:
+            note = (
+                "Simplified models of the parts, one at a time, as they will be "
+                "printed (the parts could not be put back together)."
+            )
+        out.append("<p class='note'>{}</p>".format(esc(note)))
 
     if part_rows:
         out.append("<h2>Generated parts</h2><table><tr><th>Part</th>")
