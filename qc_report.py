@@ -611,12 +611,13 @@ def place_part(name, points, case_points, case_tree=None):
     translation = start.copy()
     for threshold in (10.0, 5.0, 3.0, 2.0, 2.0, 1.5, 1.5, 1.5):
         moved = subset + translation
-        dist, index = tree.query(moved, workers=-1)
+        # (bounded searches are fast also far from the headcase)
+        dist, index = tree.query(moved, distance_upper_bound=threshold, workers=-1)
         close = dist < threshold
         if close.sum() < 100:
             return None
         translation += (case_points[index[close]] - moved[close]).mean(0)
-    dist = tree.query(subset + translation, workers=-1)[0]
+    dist = tree.query(subset + translation, distance_upper_bound=1.0, workers=-1)[0]
     if np.mean(dist < 1.0) < 0.2 or np.linalg.norm(translation - start) > 20.0:
         return None
     return rotation, translation
