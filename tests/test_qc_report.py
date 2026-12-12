@@ -1,3 +1,6 @@
+import json
+import re
+
 import numpy as np
 import pytest
 
@@ -61,6 +64,64 @@ def test_render_view_fills_pinholes_without_bleeding_edges():
     assert not np.isfinite(zbuf[19, 30])
 
 
+def _boundary_edges(faces):
+    edges = np.sort(np.concatenate([faces[:, [0, 1]], faces[:, [1, 2]], faces[:, [2, 0]]]), 1)
+    _, counts = np.unique(edges, axis=0, return_counts=True)
+    return np.sum(counts == 1)
+
+
+def test_decimate_sphere():
+    tris = 100 * icosphere(5)  # 20480 triangles
+    verts, faces = qc_report.decimate(tris, 2000)
+    assert 500 < len(faces) <= 2000
+    np.testing.assert_allclose(np.linalg.norm(verts, axis=1), 100, atol=1.0)
+    # (almost) closed: vertex clustering can leave a few non-manifold edges
+    assert _boundary_edges(faces) < 0.01 * len(faces)
+    # all the triangles still face outwards
+    corners = verts[faces]
+    normals, _ = qc_report.triangle_normals_areas(corners)
+    assert np.all((normals * corners.mean(1)).sum(1) > 0)
+    # small meshes are not changed
+    verts, faces = qc_report.decimate(tris[:100], 2000)
+    assert len(faces) == 100
+
+
+def test_decimate_keeps_sharp_edges():
+    tris = qc_report.read_stl(CASE)
+    verts, faces = qc_report.decimate(tris, 3000)
+    assert len(faces) <= 3000
+    original = tris.reshape(-1, 3)
+    # the corners of the block are kept (vertices are placed on the planes of the
+    # original triangles, not averaged)
+    np.testing.assert_allclose(verts.min(0), original.min(0), atol=1.0)
+    np.testing.assert_allclose(verts.max(0), original.max(0), atol=1.0)
+    rng = np.random.RandomState(0)
+    distance = qc_report.SignedDistance(tris, rng, n_samples=200000)
+    assert np.percentile(np.abs(distance(verts)), 99) < 1.5
+
+
+def test_encode_mesh_roundtrip():
+    verts, faces = qc_report.index_mesh(100 * icosphere(2))
+    colors = np.random.RandomState(0).random_sample((len(verts), 3))
+    mesh = qc_report.encode_mesh(verts, faces, colors)
+    json.dumps(mesh)
+    new_verts, new_faces, new_colors = qc_report.decode_mesh(mesh)
+    np.testing.assert_array_equal(new_faces, faces)
+    np.testing.assert_allclose(new_verts, verts, atol=0.01)
+    np.testing.assert_allclose(new_colors, colors, atol=0.5 / 255 + 1e-9)
+    assert qc_report.decode_mesh(qc_report.encode_mesh(verts, faces))[2] is None
+
+
+def _viewer_config(text, element_id):
+    match = re.search(
+        r"<script type='application/json' id='{}-data'>(.*?)</script>".format(element_id),
+        text,
+        flags=re.DOTALL,
+    )
+    assert match is not None
+    return json.loads(match.group(1))
+
+
 def test_head_measurements():
     rng = np.random.RandomState(0)
     points, _ = qc_report.sample_surface(fake_head(), 200000, rng)
@@ -100,6 +161,21 @@ def test_report_good_fit(tmp_path):
     assert "66% head inliers" in text
     assert "&lt;Model &amp; co&gt;.zip" in text
     assert text.count("data:image/png;base64,") == 4  # overview, slices, wall thickness, parts
+    # interactive 3D views, with simplified models stored in the page
+    assert qc_report.VIEWER_JS in text
+    scene = _viewer_config(text, "viewer-headcase")
+    names = [layer["name"] for layer in scene["layers"]]
+    assert names == ["Head model", "Customizations (removed)", "Headcase block"]
+    head_verts, _, head_colors = qc_report.decode_mesh(scene["layers"][0]["mesh"])
+    assert head_colors.shape == head_verts.shape
+    for layer in scene["layers"]:
+        assert layer["mesh"]["faces"] <= max(qc_report.VIEWER_TRIANGLES.values())
+    parts_view = _viewer_config(text, "viewer-parts")
+    assert parts_view["exclusive"]
+    assert len(parts_view["layers"]) == len(parts)
+    for layer in parts_view["layers"]:
+        assert layer["mesh"]["faces"] <= qc_report.VIEWER_TRIANGLES["part"]
+        assert [p["name"] for p in layer["view"]["presets"]] == ["Carved side", "Outside"]
 
 
 @pytest.mark.parametrize("casetype", ["s32", "s64"])
@@ -179,6 +255,9 @@ def test_report_flags_wrong_scale(tmp_path):
     # a head model in the wrong units (e.g., scaled by 0.5) is flagged
     write_stl(tmp_path / "small.stl", fake_head(scale=0.5))
     summary = qc_report.write_qc_report(
-        str(tmp_path / "qc.html"), str(tmp_path / "small.stl"), CASE, None
+        str(tmp_path / "qc.html"), str(tmp_path / "small.stl"), CASE, None,
+        interactive=False,
     )
     assert any("circumference" in w for w in summary["warnings"])
+    text = (tmp_path / "qc.html").read_text(encoding="utf-8")
+    assert "class='viewer'" not in text and "<script" not in text
