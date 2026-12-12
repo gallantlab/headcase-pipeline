@@ -17,6 +17,7 @@ from blender_code import blender_carve_model_template
 
 cwd, _ = os.path.split(__file__)
 DEFAULT_CUSTOMIZATIONS = os.path.join(cwd, "stls", "default_customizations.stl")
+BACKENDS = ("blender", "manifold")
 
 
 def _call_blender(code):
@@ -47,6 +48,21 @@ def _call_blender(code):
 def _check_file(path, description):
     if not os.path.isfile(path):
         raise FileNotFoundError("{} not found: {}".format(description, path))
+
+
+def _check_backend(backend):
+    if backend not in BACKENDS:
+        raise ValueError(
+            "backend must be one of {}, not {!r}".format(BACKENDS, backend)
+        )
+    if backend == "manifold":
+        try:
+            import manifold3d  # noqa: F401
+        except ImportError:
+            raise RuntimeError(
+                "The `manifold` backend requires the `manifold3d` Python package "
+                "(install it with `pip install manifold3d`, or use `--backend blender`)."
+            )
 
 
 def _find_obj(directory):
@@ -309,6 +325,7 @@ def gen_case(
     report=None,
     alignment=None,
     params=None,
+    backend="blender",
 ):
     """
     Generate a headcase.
@@ -341,6 +358,9 @@ def gen_case(
         Information on the alignment returned by `align_scan`, shown in the report.
     params : dict, optional
         Additional parameters shown in the QC report.
+    backend : str, optional
+        Program used to carve the headcase: "blender" (default, requires Blender
+        2.79) or "manifold" (requires the python package `manifold3d`).
 
     Returns
     -------
@@ -355,6 +375,7 @@ def gen_case(
 
     if nparts not in (2, 4):
         raise ValueError("nparts must be 2 or 4, not {!r}".format(nparts))
+    _check_backend(backend)
     scanfile = os.path.abspath(scanfile)
     _check_file(scanfile, "Aligned head model")
     if customizations is not None:
@@ -385,23 +406,36 @@ def gen_case(
             if os.path.exists(path):
                 os.remove(path)
 
-        blender_params = dict(
-            preview=casefile,
-            scan=scanfile,
-            customizations=customizations,
-            tempdir=workdir,
-            nparts=nparts,
-            shrinking_factor=float(expand_head_model),
-        )
-        print("Generating head model by calling Blender with the following parameters:")
-        print(blender_params)
-        _call_blender(blender_carve_model_template.format(**blender_params))
+        if backend == "manifold":
+            from carve import generate_parts
+
+            print("Generating headcase with manifold3d")
+            generate_parts(
+                scanfile,
+                casefile,
+                workdir,
+                customizations=customizations,
+                nparts=nparts,
+                expand_head_model=float(expand_head_model),
+            )
+        else:
+            blender_params = dict(
+                preview=casefile,
+                scan=scanfile,
+                customizations=customizations,
+                tempdir=workdir,
+                nparts=nparts,
+                shrinking_factor=float(expand_head_model),
+            )
+            print("Generating headcase by calling Blender with the following parameters:")
+            print(blender_params)
+            _call_blender(blender_carve_model_template.format(**blender_params))
 
         missing = [fn for fn, path in parts.items() if not os.path.isfile(path)]
         if missing:
             raise RuntimeError(
-                "Blender did not generate the following parts of the headcase: "
-                "{}. See the messages printed by Blender above.".format(missing)
+                "The following parts of the headcase were not generated: {}. See "
+                "the messages printed above.".format(missing)
             )
         with zipfile.ZipFile(outfile, mode="w") as pkg:
             for fn, path in parts.items():
@@ -423,6 +457,7 @@ def gen_case(
                     nparts=nparts,
                     customizations=customizations,
                     expand_head_model=expand_head_model,
+                    backend=backend,
                 ),
             )
     finally:
@@ -476,6 +511,7 @@ def pipeline(
     expand_head_model=0.1,
     report=None,
     alignment_starts=25,
+    backend="blender",
 ):
     """
     Run the pipeline to generate a head case from a head model.
@@ -502,6 +538,8 @@ def pipeline(
         Path where the QC report (html) is stored. If None, no report is generated.
     alignment_starts : int, optional
         Number of starting orientations tried by the alignment, default is 25.
+    backend : str, optional
+        Program used to carve the headcase, "blender" (default) or "manifold".
 
     Returns
     -------
@@ -524,6 +562,7 @@ def pipeline(
 
     if nparts not in (2, 4):
         raise ValueError("nparts must be 2 or 4, not {!r}".format(nparts))
+    _check_backend(backend)
     if workdir is not None:
         working_dir = os.path.abspath(workdir)
         os.makedirs(working_dir, exist_ok=True)
@@ -555,6 +594,7 @@ def pipeline(
             report=report,
             alignment=alignment,
             params=dict(input=infile),
+            backend=backend,
         )
     finally:
         if workdir is None:
@@ -642,6 +682,17 @@ if __name__ == "__main__":
         "down or flipped. Pass 1 to use only the original orientation of the head "
         "model (faster; this was the behavior of previous versions).",
     )
+    parser.add_argument(
+        "--backend",
+        type=str,
+        choices=BACKENDS,
+        default="blender",
+        help="Program used to carve the headcase. `blender` (default) requires "
+        "Blender 2.79. `manifold` uses the python package manifold3d instead: it "
+        "does not need Blender and takes a few seconds. The two give the same "
+        "parts up to small differences; `manifold` is new and has been tested on "
+        "fewer head models.",
+    )
     qc_group = parser.add_mutually_exclusive_group()
     qc_group.add_argument(
         "--qc-report",
@@ -686,6 +737,7 @@ if __name__ == "__main__":
             expand_head_model=expand_head_model,
             report=report,
             params=dict(input=infile),
+            backend=args.backend,
         )
     else:
         pipeline(
@@ -698,4 +750,5 @@ if __name__ == "__main__":
             expand_head_model=expand_head_model,
             report=report,
             alignment_starts=args.alignment_starts,
+            backend=args.backend,
         )

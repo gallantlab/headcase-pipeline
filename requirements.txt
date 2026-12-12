@@ -8,3 +8,4 @@ scikit-learn
 cython<3.0
 matplotlib
 packaging
+manifold3d
