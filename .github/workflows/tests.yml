@@ -22,11 +22,31 @@ jobs:
         with:
           python-version: "3.11"
       - name: Install dependencies
-        # MeshLab and Blender are not installed: the tests that need them are
-        # skipped or use a stand-in
+        # Blender is not installed: the tests that need it are skipped or use a
+        # stand-in. libopengl0 is needed by pymeshlab to read obj files.
         run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -q --no-install-recommends libopengl0 libglu1-mesa
           python -m pip install --upgrade pip
-          python -m pip install numpy scipy scikit-learn autograd plyfile matplotlib packaging manifold3d pytest
+          python -m pip install numpy scipy scikit-learn autograd plyfile matplotlib packaging manifold3d pymeshlab pytest pytest-xdist
           python -m pip install pycortex
       - name: Run tests
-        run: python -m pytest -v tests
+        # One thread per process, because the tests run in parallel
+        env:
+          OMP_NUM_THREADS: 1
+          OPENBLAS_NUM_THREADS: 1
+        run: python -m pytest -v -n auto tests
+
+  docker:
+    name: Run the pipeline with Blender in the Docker image
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+      - name: Build the image
+        run: docker build --tag caseforge .
+      - name: Run the pipeline on a synthetic scan
+        run: |
+          docker run --rm --entrypoint bash caseforge -c \
+            "python -m pip install pytest && python -m pytest -v tests/test_end_to_end.py -k blender"
