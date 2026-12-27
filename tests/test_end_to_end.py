@@ -13,7 +13,13 @@ import zipfile
 import numpy as np
 import pytest
 
-from synthetic_head import alignment_error, make_scan, write_ply, write_zip
+from synthetic_head import (
+    alignment_error,
+    make_head,
+    make_scan,
+    write_ply,
+    write_zip,
+)
 
 pytest.importorskip("cortex")
 pytest.importorskip("autograd")
@@ -168,6 +174,29 @@ def test_single_start(tmp_path, name):
         assert error < MAX_ERROR
     else:
         assert error > 100
+
+
+@pytest.mark.parametrize("name", ["upside_down", "backwards"])
+def test_alignment_is_repeatable(tmp_path, name):
+    # The aligned head can be a few mm away from its true position (see MAX_ERROR), but
+    # the same head has to end up in the same place wherever it starts from
+    head = make_head(seed=0)[0]
+    head = np.c_[head, np.ones(len(head))]
+    aligned = []
+    for scan_name, n_starts in [("good", 1), (name, 25)]:
+        scan = make_scan(scan_name, seed=0)
+        path = str(tmp_path / (scan_name + ".ply"))
+        write_ply(path, scan)
+        settings = dict(FAST_ALIGNMENT, fine_points=5000)
+        _, _, info = fmin_autograd.fit_xfm_autograd(
+            path, n_starts=n_starts, return_info=True, **settings
+        )
+        # from the true position of the head to the one found by the alignment
+        moved = np.array(info["matrix"]) @ np.linalg.inv(scan.to_headcase)
+        aligned.append((head @ moved.T)[:, :3])
+    difference = np.linalg.norm(aligned[0] - aligned[1], axis=1)
+    # about 0.2 mm on average
+    assert difference.mean() < 1
 
 
 @pytest.mark.skipif(shutil.which("blender") is None, reason="Blender is not installed")
