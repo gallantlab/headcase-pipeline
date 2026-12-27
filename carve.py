@@ -411,8 +411,6 @@ def carve_headcase(
 
 
 def _drop_small_components(manifold, min_fraction=MIN_PART_COMPONENT_FRACTION):
-    import manifold3d
-
     pieces = manifold.decompose()
     if len(pieces) <= 1:
         return manifold
@@ -423,7 +421,7 @@ def _drop_small_components(manifold, min_fraction=MIN_PART_COMPONENT_FRACTION):
     kept = [m for m, v in zip(pieces, vols) if v > 0 and v >= min_fraction * max_vol]
     if len(kept) == len(pieces):
         return manifold
-    return kept[0] if len(kept) == 1 else manifold3d.Manifold.compose(kept)
+    return kept[0] if len(kept) == 1 else sum(kept[1:], kept[0])
 
 
 def split_headcase(carved, nparts=4):

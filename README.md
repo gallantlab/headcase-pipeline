@@ -142,6 +142,22 @@ The pipeline also requires
 - Blender 2.79 (**Do not use newer versions of Blender, or the pipeline won't work.** Not required when passing `--backend manifold`.)
 - PyMeshLab (installed via `requirements.txt`)
 
+## Testing
+
+The tests do not need the scan of a real person. `tests/synthetic_head.py` generates head scans from the head model used for the alignment (`autocase3d/gmm_params.npz`): a good scan, and scans with the problems that can occur in practice, such as a scan that is upside down, includes the shoulders, or misses the top of the head. To run the tests, use
+
+```bash
+pip install pytest pytest-xdist
+python -m pytest -n auto tests
+```
+
+To write the synthetic scans as zip files, for example to try the pipeline, use
+
+```bash
+python tests/synthetic_head.py /tmp/scans
+python make_headcase.py /tmp/scans/good.zip Headcase.zip --headcoil s32
+```
+
 ## Common problems
 
 - The participant's head is not aligned correctly inside the headcase (turned upside down, flipped front-back, etc.): the QC report will show this problem. It can be caused by a 3D model that covers too much of the participant's shoulders. To solve this problem, the head model can be modified in MeshLab or Blender to remove the shoulders. Alternatively, the participant's head can be scanned again with a tighter bounding box only around the head. Please refer to the [scanning recommendations](docs/glab_headcase_pipeline.md) for examples of the bounding box.
