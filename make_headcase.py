@@ -94,8 +94,7 @@ def meshlab_filter(ms):
     """Apply mesh filters to clean and process a 3D model using PyMeshLab."""
     import pymeshlab
 
-    # PyMeshLab >= 2023.12 renamed Percentage/AbsoluteValue to PercentageValue/PureValue
-    percentage = getattr(pymeshlab, "PercentageValue", None) or pymeshlab.Percentage
+    # PyMeshLab >= 2023.12 renamed AbsoluteValue to PureValue
     pure_value = getattr(pymeshlab, "PureValue", None) or pymeshlab.AbsoluteValue
 
     # "Transform: Scale": convert from meters to millimeters. The scaling is
@@ -109,9 +108,11 @@ def meshlab_filter(ms):
         scalecenter="barycenter",
         unitflag=False,
     )
-    # "Merge Close Vertices"
+    # "Merge Close Vertices" closer than 0.5 mm. This must be an absolute value: a
+    # percentage would be computed on the bounding box before scaling (in meters).
     ms.apply_filter(
-        filter_name="meshing_merge_close_vertices", threshold=percentage(0.5)
+        filter_name="meshing_merge_close_vertices",
+        threshold=pure_value(0.5),
     )
     # "Remove Isolated pieces (wrt Diameter)"
     ms.apply_filter(
