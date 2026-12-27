@@ -1,6 +1,8 @@
 ## Stepwise model clean implemented in meshlab
 
-1. [Transform: Move, Translate, and center](https://github.com/gallantlab/caseforge-pipeline/blob/master/simple_serve.py#L3)
+The filters below are applied by the function `meshlab_filter` in [`make_headcase.py`](../make_headcase.py) (`meshlab_filter_pre2022` for PyMeshLab versions older than 2022.2, which use the older filter names). The PyMeshLab name of each filter is given in parentheses.
+
+1. Transform: Move, Translate, and center (`compute_matrix_from_translation`)
 
 	![step1](./explanatory_ims/step1_moveTranslateCenter.png)
 
@@ -8,25 +10,27 @@
 
 	![step1_res](./explanatory_ims/step1_res.png)
 
+* Not applied by the pipeline. The PyMeshLab version of this step used the default parameters (a translation of 0), so it had no effect and was removed. Centering is not needed: the scaling in step 3 is centered on the center of the bounding box, so the head model ends up within a few millimeters of the origin.
+
 * [meshlab function translate2](https://github.com/3DLIRIOUS/MeshLabXML/blob/ba2c13ba7cd785b94add9b95bf33414c7099be70/meshlabxml/transform.py#L11)
 
-2. [Transform: Rotate](https://github.com/gallantlab/caseforge-pipeline/blob/master/simple_serve.py#L11)
+2. Transform: Rotate (`compute_matrix_from_rotation`)
 
 	![step2](./explanatory_ims/step2_rotate.png)
 
-* (LG think no rotated was implemented, as angle of rotation is set to 0)
+* Not applied by the pipeline: the angle of rotation was 0, so this step had no effect and was removed.
 
 * [meshlab function rotate2](https://github.com/3DLIRIOUS/MeshLabXML/blob/ba2c13ba7cd785b94add9b95bf33414c7099be70/meshlabxml/transform.py#L85)
 
-3. [Transform: Scale](https://github.com/gallantlab/caseforge-pipeline/blob/master/simple_serve.py#L22)
+3. Transform: Scale (`compute_matrix_from_scaling_or_normalization`)
 
 	![step3](./explanatory_ims/step3_scale.png)
 
-* (LG tested 1000 should be the same as 1: meaning no scaling was implemented)
+* With "Uniform Scaling" selected, the X value is used for all three axes, so the model is scaled by 1000. This converts the model from meters (the unit of the Structure Sensor scans) to millimeters, which is the unit used by the rest of the pipeline (headcase models, thresholds of the following steps).
 
 * [meshlab function scale2](https://github.com/3DLIRIOUS/MeshLabXML/blob/ba2c13ba7cd785b94add9b95bf33414c7099be70/meshlabxml/transform.py#L223)
 
-4. [Merge Close Vertex](https://github.com/gallantlab/caseforge-pipeline/blob/master/simple_serve.py#L33)
+4. Merge Close Vertex (`meshing_merge_close_vertices`)
 
 	![step4](./explanatory_ims/step4_mergeVertex.png)
 
@@ -34,7 +38,7 @@
 
 * [meshlab function merge_vert](https://github.com/3DLIRIOUS/MeshLabXML/blob/ba2c13ba7cd785b94add9b95bf33414c7099be70/meshlabxml/clean.py#L8)
 
-5. [Remove Isolated Pieces](https://github.com/gallantlab/caseforge-pipeline/blob/master/simple_serve.py#L36)
+5. Remove Isolated Pieces (`meshing_remove_connected_component_by_diameter`)
 
 	![step5](./explanatory_ims/step5_removeIsolatePieces.png)
 
@@ -42,7 +46,7 @@
 
 	![step5_before](./explanatory_ims/step5_before.png)  ![step5_after](./explanatory_ims/step5_after.png)
 
-6. [Close holes: (aka. Remove Faces from Non Manifold Edges)](https://github.com/gallantlab/caseforge-pipeline/blob/master/simple_serve.py#L39)
+6. Close holes: (aka. Remove Faces from Non Manifold Edges) (`meshing_repair_non_manifold_edges` and `meshing_close_holes`)
 
 	![step6](./explanatory_ims/step6_closeHoles.png)
 
@@ -52,7 +56,7 @@
 
 * [meshlab function close_holes](https://github.com/3DLIRIOUS/MeshLabXML/blob/ba2c13ba7cd785b94add9b95bf33414c7099be70/meshlabxml/clean.py#L40)
 
-7. [Surface Reconstruction using Poisson](https://github.com/gallantlab/caseforge-pipeline/blob/master/simple_serve.py#L46)
+7. Surface Reconstruction using Poisson (`generate_surface_reconstruction_screened_poisson`)
 
 	![step7](./explanatory_ims/step7_surfaceReconstructionPoisson.png)
 
@@ -62,8 +66,10 @@
 
 * [meshlab function surface_poisson](https://github.com/3DLIRIOUS/MeshLabXML/blob/ba2c13ba7cd785b94add9b95bf33414c7099be70/meshlabxml/remesh.py#L294)
 
-8. [Vertex Attribute Transfer](https://github.com/gallantlab/caseforge-pipeline/blob/master/simple_serve.py#L52) 
+8. Vertex Attribute Transfer (`transfer_attributes_per_vertex`)
 
 	![step8](./explanatory_ims/step8_vertexAttributeTransfer.png)
 
 * [meshlab function vert_attr_2_meshes](https://github.com/3DLIRIOUS/MeshLabXML/blob/ba2c13ba7cd785b94add9b95bf33414c7099be70/meshlabxml/transfer.py#L120)
+
+* Not applied by the pipeline. This step snaps the vertices of the original mesh onto the Poisson surface, but the pipeline saves the Poisson reconstruction (the current mesh after step 7), so the transfer did not change the output and was removed.

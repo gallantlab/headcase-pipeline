@@ -13,6 +13,8 @@ Coordinate system of the headcase models (mm): x is left-right, y points towards
 top of the head, z points towards the face.
 """
 
+import functools
+import operator
 import struct
 
 import numpy as np
@@ -69,6 +71,25 @@ def write_stl(path, vertices, faces):
         f.write(records.tobytes())
 
 
+def _unique_f32_vertices(pts_f32):
+    """Order-preserving exact 1D deduplication of finite float32 (n, 3) rows."""
+    pts_f32 = np.ascontiguousarray(pts_f32, dtype=np.float32)
+    if not np.all(np.isfinite(pts_f32)):
+        return np.unique(pts_f32, axis=0, return_inverse=True)
+    # Canonicalize -0.0 to +0.0 so bit patterns match IEEE float32 equality
+    canon = pts_f32 + np.float32(0.0)
+    u = canon.view(np.uint32)
+    mask = np.where(
+        u >= np.uint32(0x80000000), np.uint32(0xFFFFFFFF), np.uint32(0x80000000)
+    )
+    uo = (u ^ mask).astype(np.uint64)
+    hi = (uo[:, 0] << np.uint64(16)) | (uo[:, 1] >> np.uint64(16))
+    lo = ((uo[:, 1] & np.uint64(0xFFFF)) << np.uint64(32)) | uo[:, 2]
+    key = hi.astype(np.float64) + 1j * lo.astype(np.float64)
+    _, first_idx, index = np.unique(key, return_index=True, return_inverse=True)
+    return canon[first_idx], index.ravel()
+
+
 def weld(tris):
     """Merge identical vertices of a triangle soup.
 
@@ -80,7 +101,7 @@ def weld(tris):
     tris = np.asarray(tris, dtype=np.float32)
     if len(tris) == 0:
         return np.zeros((0, 3), dtype=float), np.zeros((0, 3), dtype=int)
-    vertices, index = np.unique(tris.reshape(-1, 3), axis=0, return_inverse=True)
+    vertices, index = _unique_f32_vertices(tris.reshape(-1, 3))
     vertices = vertices.astype(float)
     faces = index.reshape(-1, 3)
     ok = (
@@ -91,15 +112,26 @@ def weld(tris):
     faces = faces[ok]
     if len(faces) == 0:
         return vertices, faces
+
     # Deduplicate faces sharing the same 3 vertices; opposite-winding pairs
     # (zero-volume back-to-back fins, as in stls/n32.stl) cancel out.
     sorted_faces = np.sort(faces, axis=1)
-    _, inverse, counts = np.unique(
-        sorted_faces, axis=0, return_inverse=True, return_counts=True
-    )
+    if len(vertices) < (1 << 21):
+        sf_u64 = sorted_faces.astype(np.uint64)
+        fkeys = (sf_u64[:, 0] << np.uint64(42)) | (sf_u64[:, 1] << np.uint64(21)) | sf_u64[:, 2]
+        order = np.argsort(fkeys)
+        sf_sorted = fkeys[order]
+        if not np.any(sf_sorted[1:] == sf_sorted[:-1]):
+            return vertices, faces
+        _, inverse, counts = np.unique(fkeys, return_inverse=True, return_counts=True)
+    else:
+        _, inverse, counts = np.unique(
+            sorted_faces, axis=0, return_inverse=True, return_counts=True
+        )
+        if not np.any(counts > 1):
+            return vertices, faces
+
     inverse = inverse.ravel()
-    if not np.any(counts > 1):
-        return vertices, faces
     keep = counts[inverse] == 1
     extra = []
     for group in np.where(counts > 1)[0]:
@@ -122,9 +154,15 @@ def weld(tris):
 
 def boundary_edges(faces):
     """Directed edges (n, 2) that belong to only one triangle."""
+    faces = np.asarray(faces)
+    if len(faces) == 0:
+        return np.zeros((0, 2), dtype=int)
     edges = faces[:, [0, 1, 1, 2, 2, 0]].reshape(-1, 2)
+    n_v = int(faces.max()) + 1
+    lo = np.minimum(edges[:, 0], edges[:, 1]).astype(np.int64)
+    hi = np.maximum(edges[:, 0], edges[:, 1]).astype(np.int64)
     _, inverse, counts = np.unique(
-        np.sort(edges, axis=1), axis=0, return_inverse=True, return_counts=True
+        lo * n_v + hi, return_inverse=True, return_counts=True
     )
     return edges[counts[inverse.ravel()] == 1]
 
@@ -190,11 +228,14 @@ def cap_holes(vertices, faces):
 
 def vertex_normals(vertices, faces):
     """Unit normals of the vertices (average of the face normals, area weighted)."""
+    n_verts = len(vertices)
     tris = vertices[faces]
     cross = np.cross(tris[:, 1] - tris[:, 0], tris[:, 2] - tris[:, 0])
-    normals = np.zeros_like(vertices)
+    normals = np.zeros((n_verts, 3), dtype=float)
     for ii in range(3):
-        np.add.at(normals, faces[:, ii], cross)
+        f_col = faces[:, ii]
+        for jj in range(3):
+            normals[:, jj] += np.bincount(f_col, weights=cross[:, jj], minlength=n_verts)
     norm = np.linalg.norm(normals, axis=1, keepdims=True)
     return normals / np.maximum(norm, 1e-20)
 
@@ -231,6 +272,14 @@ def _from_manifold(manifold):
     return vertices, np.asarray(mesh.tri_verts)
 
 
+def _compact_submesh(vertices, sub_faces):
+    """Compact `vertices` to only those referenced by `sub_faces` in O(V + F)."""
+    used_mask = np.zeros(len(vertices), dtype=bool)
+    used_mask[sub_faces.ravel()] = True
+    remap = np.cumsum(used_mask, dtype=sub_faces.dtype) - 1
+    return vertices[used_mask], remap[sub_faces]
+
+
 def split_welded_bodies(vertices, faces):
     """Split welded (vertices, faces) into edge-connected bodies.
 
@@ -243,8 +292,11 @@ def split_welded_bodies(vertices, faces):
     if len(faces) == 0:
         return []
     n_faces = len(faces)
-    edges = np.sort(faces[:, [0, 1, 1, 2, 2, 0]].reshape(-1, 2), axis=1)
-    _, edge_ids = np.unique(edges, axis=0, return_inverse=True)
+    raw_edges = faces[:, [0, 1, 1, 2, 2, 0]].reshape(-1, 2)
+    n_v = max(len(vertices), int(faces.max()) + 1)
+    lo = np.minimum(raw_edges[:, 0], raw_edges[:, 1]).astype(np.int64)
+    hi = np.maximum(raw_edges[:, 0], raw_edges[:, 1]).astype(np.int64)
+    _, edge_ids = np.unique(lo * n_v + hi, return_inverse=True)
     edge_ids = edge_ids.ravel()
     face_ids = np.repeat(np.arange(n_faces), 3)
     n_edges = int(edge_ids.max()) + 1
@@ -254,13 +306,11 @@ def split_welded_bodies(vertices, faces):
     )
     n_comp, labels = connected_components(inc @ inc.T, directed=False)
     if n_comp == 1:
-        used, remapped = np.unique(faces, return_inverse=True)
-        return [(vertices[used], remapped.ravel().reshape(-1, 3))]
+        return [_compact_submesh(vertices, faces)]
     bodies = []
     for label in range(n_comp):
         sub_faces = faces[labels == label]
-        used, remapped = np.unique(sub_faces, return_inverse=True)
-        bodies.append((vertices[used], remapped.ravel().reshape(-1, 3)))
+        bodies.append(_compact_submesh(vertices, sub_faces))
     return bodies
 
 
@@ -344,6 +394,17 @@ def clean_part_stl(path, min_fraction=MIN_PART_COMPONENT_FRACTION, verbose=True)
     return n_removed
 
 
+def _union_manifolds(manifolds):
+    """Union a list of manifolds across manifold3d 2.x/3.x/4.x."""
+    import manifold3d
+
+    if len(manifolds) == 1:
+        return manifolds[0]
+    if hasattr(manifold3d.Manifold, "batch_boolean"):
+        return manifold3d.Manifold.batch_boolean(manifolds, manifold3d.OpType.Add)
+    return functools.reduce(operator.add, manifolds)
+
+
 def head_manifold(scanfile, expand_head_model=0.1):
     """Load the aligned head model as a closed surface, expanded along its normals.
 
@@ -373,18 +434,25 @@ def carve_headcase(
     carved : manifold3d.Manifold
         The headcase in one piece, in the coordinate system of the headcase block.
     """
+    import manifold3d
+
     head, n_holes = head_manifold(scanfile, expand_head_model)
     if verbose and n_holes:
         print("Closed {} opening(s) of the head model".format(n_holes))
-    removed = head
+    to_remove = [head]
     if customizations is not None:
         c_verts, c_faces = weld(read_stl(customizations))
         if len(c_faces) == 0:
             raise ValueError("The customizations file is empty.")
         for b_verts, b_faces in split_welded_bodies(c_verts, c_faces):
-            removed = removed + _to_manifold(b_verts, b_faces, "customizations file")
+            to_remove.append(_to_manifold(b_verts, b_faces, "customizations file"))
     case = _to_manifold(*weld(read_stl(casefile)), "headcase model")
-    carved = case - removed
+    if hasattr(manifold3d.Manifold, "batch_boolean"):
+        carved = manifold3d.Manifold.batch_boolean(
+            [case] + to_remove, manifold3d.OpType.Subtract
+        )
+    else:
+        carved = case - _union_manifolds(to_remove)
     if carved.is_empty():
         raise ValueError("Nothing is left of the headcase after removing the head.")
     # Keep only the main connected headcase shell: on smaller heads or slender necks,
@@ -411,8 +479,6 @@ def carve_headcase(
 
 
 def _drop_small_components(manifold, min_fraction=MIN_PART_COMPONENT_FRACTION):
-    import manifold3d
-
     pieces = manifold.decompose()
     if len(pieces) <= 1:
         return manifold
@@ -423,7 +489,7 @@ def _drop_small_components(manifold, min_fraction=MIN_PART_COMPONENT_FRACTION):
     kept = [m for m, v in zip(pieces, vols) if v > 0 and v >= min_fraction * max_vol]
     if len(kept) == len(pieces):
         return manifold
-    return kept[0] if len(kept) == 1 else manifold3d.Manifold.compose(kept)
+    return _union_manifolds(kept)
 
 
 def split_headcase(carved, nparts=4):
