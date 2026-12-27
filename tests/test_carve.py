@@ -248,8 +248,11 @@ def test_smaller_head_removes_stray_front_fragments(tmp_path, casetype):
     # while keeping large structural pieces (>= 5%).
     main_box = manifold3d.Manifold.cube([60, 60, 60], True).translate((0, -20, 100))
     tiny_sliver = manifold3d.Manifold.cube([8, 8, 8], True).translate((50, -20, 100))
-    parts = carve.split_headcase(
-        manifold3d.Manifold.compose([main_box, tiny_sliver]), nparts=4
-    )
+    parts = carve.split_headcase(main_box + tiny_sliver, nparts=4)
     fb_v, fb_f = parts["front_bottom"]
     assert len(carve.split_welded_bodies(fb_v, fb_f)) == 1
+
+    # Two large pieces are both kept when the sliver is removed
+    large_piece = manifold3d.Manifold.cube([30, 30, 30], True).translate((-60, -20, 100))
+    parts = carve.split_headcase(main_box + large_piece + tiny_sliver, nparts=4)
+    assert len(carve.split_welded_bodies(*parts["front_bottom"])) == 2
