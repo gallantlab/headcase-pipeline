@@ -18,6 +18,7 @@ import json
 import os
 import re
 import sys
+from concurrent.futures import ThreadPoolExecutor
 
 import numpy as np
 from scipy.spatial import ConvexHull, cKDTree
@@ -92,19 +93,28 @@ def triangle_normals_areas(tris):
 def sample_surface(tris, n_samples, rng):
     """Sample points uniformly on a triangle mesh. Returns points and normals."""
     normals, areas = triangle_normals_areas(tris)
-    if not (areas.sum() > 0):
+    area_sum = areas.sum()
+    if not (area_sum > 0):
         raise ValueError("The mesh has no surface")
-    index = rng.choice(len(tris), n_samples, p=areas / areas.sum())
+    index = rng.choice(len(tris), n_samples, p=areas / area_sum)
     uv = rng.random_sample((n_samples, 2))
     flip = uv.sum(1) > 1
     uv[flip] = 1 - uv[flip]
-    t = tris[index]
-    points = (
-        t[:, 0]
-        + uv[:, :1] * (t[:, 1] - t[:, 0])
-        + uv[:, 1:] * (t[:, 2] - t[:, 0])
-    )
-    return points, normals[index]
+
+    v0 = tris[:, 0]
+    e1 = tris[:, 1] - v0
+    e2 = tris[:, 2] - v0
+    points = np.empty((n_samples, 3), dtype=float)
+    out_normals = np.empty((n_samples, 3), dtype=float)
+    chunk = 250000
+    for start in range(0, n_samples, chunk):
+        end = min(start + chunk, n_samples)
+        idx = index[start:end]
+        points[start:end] = (
+            v0[idx] + uv[start:end, :1] * e1[idx] + uv[start:end, 1:] * e2[idx]
+        )
+        out_normals[start:end] = normals[idx]
+    return points, out_normals
 
 
 class SignedDistance:
@@ -117,7 +127,11 @@ class SignedDistance:
 
     def __init__(self, tris, rng, n_samples=400000):
         self.points, self.normals = sample_surface(tris, n_samples, rng)
-        self.tree = cKDTree(self.points)
+        # Sliding-midpoint 1D hyperplane splits avoid flat CAD plane degeneracy
+        # and compact-node 3D box traversal overhead while preserving exact distances
+        self.tree = cKDTree(
+            self.points, leafsize=64, balanced_tree=False, compact_nodes=False
+        )
 
     def __call__(self, query, k=6):
         dist, index = self.tree.query(query, k=k, workers=-1)
@@ -131,6 +145,29 @@ class SignedDistance:
         return sign * dist[:, 0]
 
 
+def _unique_rounded_vertices(pts, decimals=4):
+    """Deduplicate finite (n, 3) points rounded to `decimals` via 1D packed keys."""
+    rpts = pts.round(decimals)
+    if len(rpts) == 0:
+        return np.zeros((0, 3), dtype=float), np.zeros(0, dtype=np.int64)
+    scale = 10.0**decimals
+    q_float = np.rint(rpts * scale)
+    if np.all(np.abs(q_float) < 1e9):
+        q = q_float.astype(np.int64)
+        q -= q.min(axis=0)
+        if int(q.max()) < (1 << 31):
+            uo = q.astype(np.uint64)
+            hi = (uo[:, 0] << np.uint64(16)) | (uo[:, 1] >> np.uint64(16))
+            lo = ((uo[:, 1] & np.uint64(0xFFFF)) << np.uint64(32)) | uo[:, 2]
+            key = hi.astype(np.float64) + 1j * lo.astype(np.float64)
+            _, first_idx, inverse = np.unique(
+                key, return_index=True, return_inverse=True
+            )
+            return rpts[first_idx], inverse.ravel()
+    verts, inverse = np.unique(rpts, axis=0, return_inverse=True)
+    return verts, inverse.ravel()
+
+
 def split_bodies(tris):
     """Split triangles (n, 3, 3) into connected bodies (triangles sharing vertices)."""
     from scipy.sparse import coo_matrix
@@ -138,12 +175,16 @@ def split_bodies(tris):
 
     if len(tris) == 0:
         return []
-    _, index = np.unique(tris.reshape(-1, 3).round(4), axis=0, return_inverse=True)
+    pts = np.asarray(tris, dtype=float).reshape(-1, 3)
+    if np.all(np.isfinite(pts)):
+        _, index = _unique_rounded_vertices(pts, decimals=4)
+    else:
+        _, index = np.unique(pts.round(4), axis=0, return_inverse=True)
     index = index.reshape(-1, 3)
-    n = index.max() + 1
+    n = int(index.max()) + 1
     rows = np.concatenate([index[:, 0], index[:, 1]])
     cols = np.concatenate([index[:, 1], index[:, 2]])
-    graph = coo_matrix((np.ones(len(rows)), (rows, cols)), shape=(n, n))
+    graph = coo_matrix((np.ones(len(rows), dtype=np.int8), (rows, cols)), shape=(n, n))
     _, labels = connected_components(graph, directed=False)
     tri_labels = labels[index[:, 0]]
     return [tris[tri_labels == label] for label in np.unique(tri_labels)]
@@ -158,10 +199,8 @@ def index_mesh(tris):
     tris = tris[np.all(np.isfinite(tris.reshape(len(tris), 9)), axis=1)]
     if len(tris) == 0:
         return np.zeros((0, 3)), np.zeros((0, 3), dtype=np.int64)
-    verts, inverse = np.unique(
-        tris.reshape(-1, 3).round(4), axis=0, return_inverse=True
-    )
-    faces = inverse.reshape(-1, 3)
+    verts, inverse = _unique_rounded_vertices(tris.reshape(-1, 3), decimals=4)
+    faces = inverse.reshape(-1, 3).astype(np.int64)
     distinct = (
         (faces[:, 0] != faces[:, 1])
         & (faces[:, 1] != faces[:, 2])
@@ -179,23 +218,13 @@ def _vertex_sums(faces, values, n_vertices):
     return out
 
 
-def decimate(tris, max_triangles):
-    """Simplify a triangle mesh (n, 3, 3) to at most `max_triangles` triangles.
-
-    Uses topology-preserving quadric error metric (QEM) batch edge collapse
-    (Garland & Heckbert, 1997): edges are ranked by the squared distance of their
-    optimal collapse position to the planes of the adjacent triangles, and batches
-    of independent low-error edges that keep manifold topology and face orientation
-    are collapsed together. Sharp CAD edges and cutout rims stay crisp and closed.
-
-    Returns vertices (m, 3) and faces (k, 3).
-    """
-    verts, faces = index_mesh(tris)
+def _decimate_indexed(verts, faces, max_triangles):
+    """Vectorized topology-preserving QEM batch edge collapse on indexed `(verts, faces)`."""
     if len(faces) <= max_triangles:
         return verts, faces
 
-    verts = verts.astype(np.float64, copy=True)
-    faces = faces.astype(np.int64, copy=True)
+    verts = np.asarray(verts, dtype=np.float64).copy()
+    faces = np.asarray(faces, dtype=np.int64).copy()
     n_verts = len(verts)
 
     # Unweighted plane quadrics (squared distance in mm^2 to each face plane) so
@@ -211,42 +240,53 @@ def decimate(tris, max_triangles):
     quadrics = _vertex_sums(faces, face_quadrics, n_verts)
 
     # Perpendicular wall quadrics along open boundary edges to preserve boundaries
-    e_raw = np.concatenate(
-        [faces[:, [0, 1]], faces[:, [1, 2]], faces[:, [2, 0]]], axis=0
-    )
-    e_face = np.tile(np.arange(len(faces)), 3)
-    e_key = np.minimum(e_raw[:, 0], e_raw[:, 1]) * n_verts + np.maximum(
-        e_raw[:, 0], e_raw[:, 1]
-    )
+    e_raw0 = np.concatenate([faces[:, 0], faces[:, 1], faces[:, 2]])
+    e_raw1 = np.concatenate([faces[:, 1], faces[:, 2], faces[:, 0]])
+    e_key = np.minimum(e_raw0, e_raw1) * n_verts + np.maximum(e_raw0, e_raw1)
     _, first_idx, counts = np.unique(e_key, return_index=True, return_counts=True)
     bnd = counts == 1
     if np.any(bnd):
         bi = first_idx[bnd]
-        bu, bv = e_raw[bi, 0], e_raw[bi, 1]
-        bn = np.cross(normals[e_face[bi]], verts[bv] - verts[bu])
+        b_u, b_v = e_raw0[bi], e_raw1[bi]
+        e_face = bi % len(faces)
+        bn = np.cross(normals[e_face], verts[b_v] - verts[b_u])
         blen = np.linalg.norm(bn, axis=1, keepdims=True)
         ok = blen[:, 0] > 1e-12
         if np.any(ok):
-            bu, bv = bu[ok], bv[ok]
+            b_u, b_v = b_u[ok], b_v[ok]
             bn = bn[ok] / blen[ok]
-            bp = np.concatenate([bn, -(bn * verts[bu]).sum(1, keepdims=True)], axis=1)
+            bp = np.concatenate([bn, -(bn * verts[b_u]).sum(1, keepdims=True)], axis=1)
             bq = 10.0 * bp[:, upper[0]] * bp[:, upper[1]]
             for j in range(10):
-                quadrics[:, j] += np.bincount(bu, bq[:, j], n_verts)
-                quadrics[:, j] += np.bincount(bv, bq[:, j], n_verts)
+                quadrics[:, j] += np.bincount(b_u, bq[:, j], n_verts)
+                quadrics[:, j] += np.bincount(b_v, bq[:, j], n_verts)
 
-    for _ in range(100):
+    blocked_keys = np.empty(0, dtype=np.int64)
+    for _ in range(200):
         n_faces = len(faces)
         if n_faces <= max_triangles:
             break
 
         if n_verts > max(n_faces, 1000):
-            used, remapped = np.unique(faces, return_inverse=True)
-            if len(used) < 0.75 * n_verts:
-                verts = verts[used]
-                quadrics = quadrics[used]
-                faces = remapped.reshape(-1, 3)
-                n_verts = len(verts)
+            used_mask = np.zeros(n_verts, dtype=bool)
+            used_mask[faces.ravel()] = True
+            n_used = int(used_mask.sum())
+            if n_used < 0.70 * n_verts:
+                remap_c = np.cumsum(used_mask, dtype=np.int64) - 1
+                if len(blocked_keys) > 0:
+                    bu_old = blocked_keys // n_verts
+                    bv_old = blocked_keys - bu_old * n_verts
+                    keep_b = used_mask[bu_old] & used_mask[bv_old]
+                    bu_new = remap_c[bu_old[keep_b]]
+                    bv_new = remap_c[bv_old[keep_b]]
+                    blocked_keys = np.unique(
+                        np.minimum(bu_new, bv_new) * n_used
+                        + np.maximum(bu_new, bv_new)
+                    )
+                verts = verts[used_mask]
+                quadrics = quadrics[used_mask]
+                faces = remap_c[faces]
+                n_verts = n_used
 
         # Unique undirected edges via packed 1D keys
         e0 = np.concatenate([faces[:, 0], faces[:, 1], faces[:, 2]])
@@ -257,8 +297,35 @@ def decimate(tris, max_triangles):
         u = keys // n_verts
         v = keys - u * n_verts
 
+        bnd_edge_mask = e_counts != 2
+        is_bnd_vert = np.zeros(n_verts, dtype=bool)
+        if np.any(bnd_edge_mask):
+            is_bnd_vert[u[bnd_edge_mask]] = True
+            is_bnd_vert[v[bnd_edge_mask]] = True
+
+        eligible = (e_counts <= 2) & ~(
+            (e_counts == 2) & is_bnd_vert[u] & is_bnd_vert[v]
+        )
+        if len(blocked_keys) > 0 and len(keys) > 0:
+            pos = np.searchsorted(keys, blocked_keys)
+            in_b = pos < len(keys)
+            pos_v = pos[in_b]
+            hit = pos_v[keys[pos_v] == blocked_keys[in_b]]
+            eligible[hit] = False
+
+        el_idx = np.flatnonzero(eligible)
+        if len(el_idx) == 0:
+            if len(blocked_keys) > 0:
+                blocked_keys = np.empty(0, dtype=np.int64)
+                continue
+            break
+
+        u_el = u[el_idx]
+        v_el = v[el_idx]
+        ec_el = e_counts[el_idx]
+
         # Optimal collapse point x* solving A x = -b (3x3 symmetric Cramer's rule)
-        q_sum = quadrics[u] + quadrics[v]
+        q_sum = quadrics[u_el] + quadrics[v_el]
         a00, a01, a02, b0 = q_sum[:, 0], q_sum[:, 1], q_sum[:, 2], q_sum[:, 3]
         a11, a12, b1 = q_sum[:, 4], q_sum[:, 5], q_sum[:, 6]
         a22, b2, c = q_sum[:, 7], q_sum[:, 8], q_sum[:, 9]
@@ -274,19 +341,19 @@ def decimate(tris, max_triangles):
         trace = a00 + a11 + a22
         good_det = np.abs(det) > 1e-6 * np.maximum(trace**3, 1e-30)
         safe_det = np.where(good_det, det, 1.0)
-        x_opt = np.stack(
+        x_opt = np.column_stack(
             [
                 -(c00 * b0 + c01 * b1 + c02 * b2) / safe_det,
                 -(c01 * b0 + c11 * b1 + c12 * b2) / safe_det,
                 -(c02 * b0 + c12 * b1 + c22 * b2) / safe_det,
-            ],
-            axis=1,
+            ]
         )
 
-        vu, vv = verts[u], verts[v]
+        vu, vv = verts[u_el], verts[v_el]
         vm = 0.5 * (vu + vv)
-        edge_len_sq = np.sum((vv - vu) ** 2, axis=1)
-        too_far = np.sum((x_opt - vm) ** 2, axis=1) > np.maximum(edge_len_sq, 1e-12)
+        edge_len_sq = np.einsum("ij,ij->i", vv - vu, vv - vu)
+        d_opt = x_opt - vm
+        too_far = np.einsum("ij,ij->i", d_opt, d_opt) > np.maximum(edge_len_sq, 1e-12)
         use_opt = good_det & ~too_far
 
         def _eval_q(p):
@@ -300,28 +367,24 @@ def decimate(tris, max_triangles):
                 + c
             )
 
-        all_err = np.stack(
-            [
-                np.where(use_opt, _eval_q(x_opt), np.inf),
-                _eval_q(vm),
-                _eval_q(vu),
-                _eval_q(vv),
-            ],
-            axis=1,
-        )
-        best_choice = np.argmin(all_err, axis=1)
-        best_cost = np.maximum(all_err[np.arange(len(u)), best_choice], 0.0)
-        best_pos = np.where(
-            (best_choice == 0)[:, None],
-            x_opt,
-            np.where(
-                (best_choice == 1)[:, None],
-                vm,
-                np.where((best_choice == 2)[:, None], vu, vv),
-            ),
-        )
+        best_cost = _eval_q(vm)
+        best_pos = vm.copy()
+        for cand_p in (vu, vv):
+            err_p = _eval_q(cand_p)
+            better = err_p < best_cost
+            if np.any(better):
+                best_cost = np.where(better, err_p, best_cost)
+                best_pos[better] = cand_p[better]
+        if np.any(use_opt):
+            err_opt = _eval_q(x_opt)
+            better = use_opt & (err_opt <= best_cost)
+            if np.any(better):
+                best_cost = np.where(better, err_opt, best_cost)
+                best_pos[better] = x_opt[better]
+
+        best_cost = np.maximum(best_cost, 0.0)
         # Tiny length tie-breaker collapses shorter edges first on flat regions
-        score = np.where(e_counts > 2, np.inf, best_cost + 1e-8 * edge_len_sq)
+        score = best_cost + 1e-8 * edge_len_sq
 
         target_collapses = max(1, (n_faces - max_triangles + 1) // 2)
         max_try = min(len(score), max(target_collapses * 3, 2000))
@@ -331,121 +394,177 @@ def decimate(tris, max_triangles):
         else:
             cand = np.argsort(score)
 
-        # Vertex -> incident faces CSR index
-        f_verts = faces.reshape(-1)
-        f_ids = np.repeat(np.arange(n_faces, dtype=np.int64), 3)
-        v_order = np.argsort(f_verts, kind="mergesort")
-        v_sorted = f_verts[v_order]
-        f_sorted = f_ids[v_order].tolist()
-        counts_v = np.bincount(v_sorted, minlength=n_verts)
-        v_ends = np.cumsum(counts_v).tolist()
-        v_starts = [0] + v_ends[:-1]
+        cu = u_el[cand]
+        cv = v_el[cand]
+        cpos = best_pos[cand]
+        cec = ec_el[cand]
+        m_cand = len(cand)
 
-        fc = verts[faces]
-        fn_raw = np.cross(fc[:, 1] - fc[:, 0], fc[:, 2] - fc[:, 0])
-        fn_len = np.linalg.norm(fn_raw, axis=1)
-        fn_unit = np.divide(
-            fn_raw,
-            fn_len[:, None],
-            out=np.zeros_like(fn_raw),
-            where=fn_len[:, None] > 1e-12,
-        )
+        # Multi-pass vectorized Luby distance-2 independent set + link & flip checks
+        locked = np.zeros(n_verts, dtype=bool)
+        alive = np.ones(m_cand, dtype=bool)
+        acc_u, acc_v, acc_pos = [], [], []
+        new_blocked = []
+        n_acc = 0
+        min_worthwhile = min(256, max(16, target_collapses // 16))
 
-        bnd_edge_mask = e_counts != 2
-        is_bnd_vert = np.zeros(n_verts, dtype=bool)
-        if np.any(bnd_edge_mask):
-            is_bnd_vert[u[bnd_edge_mask]] = True
-            is_bnd_vert[v[bnd_edge_mask]] = True
-
-        faces_list = faces.tolist()
-        verts_list = verts.tolist()
-        fn_list = fn_unit.tolist()
-        fn_ok = (fn_len > 1e-12).tolist()
-        bnd_v_list = is_bnd_vert.tolist()
-        locked = [False] * n_verts
-
-        selected_u, selected_v, selected_pos = [], [], []
-        for a, b, (px, py, pz), ec in zip(
-            u[cand].tolist(),
-            v[cand].tolist(),
-            best_pos[cand].tolist(),
-            e_counts[cand].tolist(),
-        ):
-            if len(selected_u) >= target_collapses or ec > 2:
+        for _pass in range(4):
+            if n_acc >= target_collapses:
                 break
-            if locked[a] or locked[b]:
-                continue
-            if ec == 2 and bnd_v_list[a] and bnd_v_list[b]:
-                continue
+            alive &= ~(locked[cu] | locked[cv])
+            act = np.flatnonzero(alive)
+            if len(act) == 0 or (_pass > 0 and n_acc > 0 and len(act) < min_worthwhile):
+                break
 
-            fa = f_sorted[v_starts[a] : v_ends[a]]
-            fb = f_sorted[v_starts[b] : v_ends[b]]
+            inf_rank = m_cand + 1
+            v_min = np.full(n_verts, inf_rank, dtype=np.int64)
+            np.minimum.at(v_min, cu[act], act)
+            np.minimum.at(v_min, cv[act], act)
+
+            nbr_min = v_min.copy()
+            np.minimum.at(nbr_min, u, v_min[v])
+            np.minimum.at(nbr_min, v, v_min[u])
+
+            win = act[(act <= nbr_min[cu[act]]) & (act <= nbr_min[cv[act]])]
+            if len(win) == 0 or (_pass > 0 and n_acc > 0 and len(win) < min_worthwhile):
+                break
+            alive[win] = False
+
+            su_w = cu[win]
+            sv_w = cv[win]
+            spos_w = cpos[win]
+            sec_w = cec[win]
+            kw = len(win)
 
             # Link condition prevents creating non-manifold edges or pinching handles
-            na = set()
-            for fi in fa:
-                t0, t1, t2 = faces_list[fi]
-                na.add(t0)
-                na.add(t1)
-                na.add(t2)
-            na.discard(a)
-            na.discard(b)
-            nb = set()
-            for fi in fb:
-                t0, t1, t2 = faces_list[fi]
-                nb.add(t0)
-                nb.add(t1)
-                nb.add(t2)
-            nb.discard(a)
-            nb.discard(b)
-            if len(na & nb) != ec:
+            tag_a = np.full(n_verts, -1, dtype=np.int64)
+            tag_b = np.full(n_verts, -1, dtype=np.int64)
+            tag_a[su_w] = np.arange(kw, dtype=np.int64)
+            tag_b[sv_w] = np.arange(kw, dtype=np.int64)
+
+            ta_u, ta_v = tag_a[u], tag_a[v]
+            ma1 = (ta_u >= 0) & (v != sv_w[np.maximum(ta_u, 0)])
+            ma2 = (ta_v >= 0) & (u != sv_w[np.maximum(ta_v, 0)])
+            pairs_a = np.concatenate(
+                [ta_u[ma1] * n_verts + v[ma1], ta_v[ma2] * n_verts + u[ma2]]
+            )
+
+            tb_u, tb_v = tag_b[u], tag_b[v]
+            mb1 = (tb_u >= 0) & (v != su_w[np.maximum(tb_u, 0)])
+            mb2 = (tb_v >= 0) & (u != su_w[np.maximum(tb_v, 0)])
+            pairs_b = np.concatenate(
+                [tb_u[mb1] * n_verts + v[mb1], tb_v[mb2] * n_verts + u[mb2]]
+            )
+
+            all_pairs = np.sort(np.concatenate([pairs_a, pairs_b]))
+            if len(all_pairs) > 1:
+                dup = all_pairs[:-1] == all_pairs[1:]
+                common_k = all_pairs[:-1][dup] // n_verts
+                common_cnt = np.bincount(common_k, minlength=kw)
+            else:
+                common_cnt = np.zeros(kw, dtype=np.int64)
+
+            link_ok = common_cnt == sec_w
+            if not np.all(link_ok):
+                bad_l = ~link_ok
+                new_blocked.append(su_w[bad_l] * n_verts + sv_w[bad_l])
+            if not np.any(link_ok):
                 continue
+            su_w = su_w[link_ok]
+            sv_w = sv_w[link_ok]
+            spos_w = spos_w[link_ok]
+            kw = len(su_w)
 
             # Reject collapses that flip or severely fold any surviving incident face
-            bad = False
-            for src, flist, other in ((a, fa, b), (b, fb, a)):
-                for fi in flist:
-                    t0, t1, t2 = faces_list[fi]
-                    if t0 == other or t1 == other or t2 == other or not fn_ok[fi]:
-                        continue
-                    p0 = (px, py, pz) if t0 == src else verts_list[t0]
-                    p1 = (px, py, pz) if t1 == src else verts_list[t1]
-                    p2 = (px, py, pz) if t2 == src else verts_list[t2]
-                    ux, uy, uz = p1[0] - p0[0], p1[1] - p0[1], p1[2] - p0[2]
-                    vx_, vy_, vz_ = p2[0] - p0[0], p2[1] - p0[1], p2[2] - p0[2]
-                    nx = uy * vz_ - uz * vy_
-                    ny = uz * vx_ - ux * vz_
-                    nz = ux * vy_ - uy * vx_
-                    n2 = nx * nx + ny * ny + nz * nz
-                    if n2 <= 1e-24:
-                        bad = True
-                        break
-                    ox, oy, oz = fn_list[fi]
-                    dot = nx * ox + ny * oy + nz * oz
-                    if dot <= 0.0 or dot * dot <= 0.04 * n2:
-                        bad = True
-                        break
-                if bad:
-                    break
-            if bad:
+            cid = np.full(n_verts, -1, dtype=np.int64)
+            cid[su_w] = np.arange(kw, dtype=np.int64)
+            cid[sv_w] = np.arange(kw, dtype=np.int64)
+            fcid = cid[faces]
+            surv = np.flatnonzero((fcid >= 0).sum(axis=1) == 1)
+            if len(surv) > 0:
+                surv_k = fcid[surv].max(axis=1)
+                sf = faces[surv]
+                old_c = verts[sf]
+                old_n = np.cross(old_c[:, 1] - old_c[:, 0], old_c[:, 2] - old_c[:, 0])
+                old_len = np.linalg.norm(old_n, axis=1)
+                fn_ok = old_len > 1e-12
+
+                c0 = np.where(
+                    (fcid[surv, 0] >= 0)[:, None],
+                    spos_w[np.maximum(fcid[surv, 0], 0)],
+                    old_c[:, 0],
+                )
+                c1 = np.where(
+                    (fcid[surv, 1] >= 0)[:, None],
+                    spos_w[np.maximum(fcid[surv, 1], 0)],
+                    old_c[:, 1],
+                )
+                c2 = np.where(
+                    (fcid[surv, 2] >= 0)[:, None],
+                    spos_w[np.maximum(fcid[surv, 2], 0)],
+                    old_c[:, 2],
+                )
+                new_n = np.cross(c1 - c0, c2 - c0)
+                new_n2 = np.einsum("ij,ij->i", new_n, new_n)
+                with np.errstate(divide="ignore", invalid="ignore"):
+                    old_unit = np.where(
+                        fn_ok[:, None],
+                        old_n / np.maximum(old_len[:, None], 1e-30),
+                        0.0,
+                    )
+                dot = np.einsum("ij,ij->i", new_n, old_unit)
+                bad_face = fn_ok & (
+                    (new_n2 <= 1e-24) | (dot <= 0.0) | (dot * dot <= 0.04 * new_n2)
+                )
+                if np.any(bad_face):
+                    bad_k = np.zeros(kw, dtype=bool)
+                    bad_k[surv_k[bad_face]] = True
+                    new_blocked.append(su_w[bad_k] * n_verts + sv_w[bad_k])
+                    keep_k = ~bad_k
+                    su_w = su_w[keep_k]
+                    sv_w = sv_w[keep_k]
+                    spos_w = spos_w[keep_k]
+                    kw = len(su_w)
+
+            if kw == 0:
                 continue
 
-            locked[a] = True
-            locked[b] = True
-            for wv in na:
-                locked[wv] = True
-            for wv in nb:
-                locked[wv] = True
-            selected_u.append(a)
-            selected_v.append(b)
-            selected_pos.append((px, py, pz))
+            if n_acc + kw > target_collapses:
+                take = target_collapses - n_acc
+                su_w = su_w[:take]
+                sv_w = sv_w[:take]
+                spos_w = spos_w[:take]
+                kw = take
 
-        if not selected_u:
+            win_v = np.zeros(n_verts, dtype=bool)
+            win_v[su_w] = True
+            win_v[sv_w] = True
+            locked |= win_v
+            hit_e = win_v[u] | win_v[v]
+            locked[u[hit_e]] = True
+            locked[v[hit_e]] = True
+
+            acc_u.append(su_w)
+            acc_v.append(sv_w)
+            acc_pos.append(spos_w)
+            n_acc += kw
+
+        if n_acc == 0:
+            if len(blocked_keys) > 0:
+                blocked_keys = np.empty(0, dtype=np.int64)
+                continue
             break
 
-        su = np.array(selected_u, dtype=np.int64)
-        sv = np.array(selected_v, dtype=np.int64)
-        verts[su] = np.array(selected_pos, dtype=np.float64)
+        if new_blocked:
+            blocked_keys = np.unique(np.concatenate([blocked_keys] + new_blocked))
+        if len(blocked_keys) > 0:
+            bu_k = blocked_keys // n_verts
+            bv_k = blocked_keys - bu_k * n_verts
+            blocked_keys = blocked_keys[~(locked[bu_k] | locked[bv_k])]
+
+        su = np.concatenate(acc_u)
+        sv = np.concatenate(acc_v)
+        verts[su] = np.vstack(acc_pos)
         quadrics[su] += quadrics[sv]
         remap = np.arange(n_verts, dtype=np.int64)
         remap[sv] = su
@@ -457,39 +576,74 @@ def decimate(tris, max_triangles):
         )
         faces = faces[keep]
 
-    used, new_faces = np.unique(faces, return_inverse=True)
-    return verts[used], new_faces.reshape(-1, 3)
+    used_mask = np.zeros(n_verts, dtype=bool)
+    used_mask[faces.ravel()] = True
+    remap_f = np.cumsum(used_mask, dtype=np.int64) - 1
+    return verts[used_mask], remap_f[faces]
+
+
+def decimate(tris, max_triangles):
+    """Simplify a triangle mesh (n, 3, 3) to at most `max_triangles` triangles.
+
+    Uses topology-preserving quadric error metric (QEM) batch edge collapse
+    (Garland & Heckbert, 1997): edges are ranked by the squared distance of their
+    optimal collapse position to the planes of the adjacent triangles, and batches
+    of independent low-error edges that keep manifold topology and face orientation
+    are collapsed together. Sharp CAD edges and cutout rims stay crisp and closed.
+
+    Returns vertices (m, 3) and faces (k, 3).
+    """
+    verts, faces = index_mesh(tris)
+    return _decimate_indexed(verts, faces, max_triangles)
 
 
 def _hex_to_rgb(color):
     return np.array([int(color[i : i + 2], 16) for i in (1, 3, 5)]) / 255.0
 
 
-def render_view(points, normals, rgb, view, center, half_size, pixels=340):
-    """Orthographic shaded rendering of surface samples.
-
-    Returns an image (pixels, pixels, 3) and a depth buffer (larger is closer to the
-    viewer, -inf where nothing was drawn). `view` is the name of one of the VIEWS
-    or a tuple (image right, image up, towards the viewer).
-    """
+def _project_view(points, view, center, half_size, pixels=340):
+    """Project surface samples into an orthographic depth buffer in O(N) time."""
     if isinstance(view, str):
         view = VIEWS[view]
-    right, up, near = [np.array(v, dtype=float) for v in view]
-    rel = points - center
-    ix = np.floor((rel @ right + half_size) / (2 * half_size) * pixels).astype(int)
-    iy = np.floor((half_size - rel @ up) / (2 * half_size) * pixels).astype(int)
-    depth = rel @ near
+    right, up, near = [np.asarray(v, dtype=float) for v in view]
+    center = np.asarray(center, dtype=float)
+
+    scale = pixels / (2.0 * half_size)
+    x_proj = points @ right - float(center @ right)
+    y_proj = points @ up - float(center @ up)
+    ix = np.floor((x_proj + half_size) * scale).astype(np.intp)
+    iy = np.floor((half_size - y_proj) * scale).astype(np.intp)
+
+    ok_idx = np.flatnonzero((ix >= 0) & (ix < pixels) & (iy >= 0) & (iy < pixels))
+    zbuf = np.full((pixels, pixels), -np.inf, dtype=float)
+    if len(ok_idx) == 0:
+        return zbuf, np.empty(0, dtype=np.intp), np.empty(0, dtype=np.intp), (right, up, near)
+
+    pix = iy[ok_idx] * pixels + ix[ok_idx]
+    depth = points[ok_idx] @ near - float(center @ near)
+    zbuf_flat = zbuf.ravel()
+    np.maximum.at(zbuf_flat, pix, depth)
+    win_local = np.flatnonzero(depth == zbuf_flat[pix])
+    return zbuf, ok_idx[win_local], pix[win_local], (right, up, near)
+
+
+def _shade_projected_view(proj, normals, rgb, pixels=340):
+    """Shade winning samples of a pre-projected view and apply 2-pass pinhole fill."""
+    zbuf_in, win_orig, win_pix, (right, up, near) = proj
+    zbuf = zbuf_in.copy()
+    image = np.ones((pixels, pixels, 3), dtype=float)
+    if len(win_orig) == 0:
+        return image, zbuf
+
     light = near + 0.35 * up + 0.25 * right
     light /= np.linalg.norm(light)
-    shade = 0.4 + 0.6 * np.clip(normals @ light, 0, 1)
-
-    ok = (ix >= 0) & (ix < pixels) & (iy >= 0) & (iy < pixels)
-    order = np.argsort(depth[ok])  # the closest sample is written last
-    ix, iy = ix[ok][order], iy[ok][order]
-    image = np.ones((pixels, pixels, 3))
-    zbuf = np.full((pixels, pixels), -np.inf)
-    image[iy, ix] = (rgb[ok] * shade[ok][:, None])[order]
-    zbuf[iy, ix] = depth[ok][order]
+    shade = 0.4 + 0.6 * np.clip(normals[win_orig] @ light, 0.0, 1.0)
+    rgb_arr = np.asarray(rgb, dtype=float)
+    if rgb_arr.ndim == 1:
+        colors = shade[:, None] * rgb_arr[None, :]
+    else:
+        colors = rgb_arr[win_orig] * shade[:, None]
+    image.reshape(-1, 3)[win_pix] = colors
 
     # Fill isolated 1-2 pixel sampling pinholes (where samples missed the front
     # surface and fell through to a far backface or background) without blurring
@@ -503,17 +657,17 @@ def render_view(points, normals, rgb, view, center, half_size, pixels=340):
                 for dy, dx in offsets
             ]
         )
+        closer = np.isfinite(nbr_z) & (nbr_z > center_z[None] + 5.0)
+        n_closer = closer.sum(0)
+        fill = n_closer >= 6
+        if not fill.any():
+            break
         nbr_img = np.stack(
             [
                 image[1 + dy : pixels - 1 + dy, 1 + dx : pixels - 1 + dx]
                 for dy, dx in offsets
             ]
         )
-        closer = np.isfinite(nbr_z) & (nbr_z > center_z[None] + 5.0)
-        n_closer = closer.sum(0)
-        fill = n_closer >= 6
-        if not fill.any():
-            break
         safe_count = np.maximum(n_closer, 1)
         image[1:-1, 1:-1][fill] = (
             (nbr_img * closer[..., None]).sum(0)[fill] / safe_count[fill, None]
@@ -522,6 +676,17 @@ def render_view(points, normals, rgb, view, center, half_size, pixels=340):
             np.where(closer, nbr_z, 0.0).sum(0)[fill] / safe_count[fill]
         )
     return image, zbuf
+
+
+def render_view(points, normals, rgb, view, center, half_size, pixels=340):
+    """Orthographic shaded rendering of surface samples.
+
+    Returns an image (pixels, pixels, 3) and a depth buffer (larger is closer to the
+    viewer, -inf where nothing was drawn). `view` is the name of one of the VIEWS
+    or a tuple (image right, image up, towards the viewer).
+    """
+    proj = _project_view(points, view, center, half_size, pixels=pixels)
+    return _shade_projected_view(proj, normals, rgb, pixels=pixels)
 
 
 def head_measurements(points):
@@ -576,19 +741,29 @@ def analyze_fit(
     ):
         # only the points inside the bounding box can be inside the customizations
         corners = customization_tris.reshape(-1, 3)
-        inside_box = np.all(
-            (head_points >= corners.min(0)) & (head_points <= corners.max(0)), axis=1
+        inside_box = np.flatnonzero(
+            np.all(
+                (head_points >= corners.min(0)) & (head_points <= corners.max(0)),
+                axis=1,
+            )
         )
-        if inside_box.any():
+        if len(inside_box):
             # The customizations are several closed bodies that overlap. The sign of
             # the distance to the closest surface is only valid for one closed body,
-            # so each body is tested on its own.
-            inside = np.zeros(inside_box.sum(), dtype=bool)
+            # so each body is tested on its own within its tight bounding box.
+            box_pts = head_points[inside_box]
+            inside = np.zeros(len(inside_box), dtype=bool)
             for body in split_bodies(customization_tris):
                 if not (triangle_normals_areas(body)[1].sum() > 0):
                     continue
+                bc = body.reshape(-1, 3)
+                in_body_box = np.flatnonzero(
+                    np.all((box_pts >= bc.min(0)) & (box_pts <= bc.max(0)), axis=1)
+                )
+                if len(in_body_box) == 0:
+                    continue
                 distance = SignedDistance(body, rng, n_samples=100000)
-                inside |= distance(head_points[inside_box]) < 0
+                inside[in_body_box] |= distance(box_pts[in_body_box]) < 0
             removed[inside_box] = inside
     covered = (signed < 0) & ~removed
     wall = np.where(covered, -signed, np.nan)
@@ -629,13 +804,16 @@ def _grid(images):
     return fig
 
 
-def figure_overview(head, case, center, half_size):
+def figure_overview(head, case, center, half_size, _head_proj=None):
     """Head model (gray) seen through the translucent headcase block (blue)."""
     images = {}
-    head_rgb = np.tile(_hex_to_rgb("#b9b9b9"), (len(head[0]), 1))
-    case_rgb = np.tile(_hex_to_rgb(BLUE), (len(case[0]), 1))
+    head_rgb = _hex_to_rgb("#b9b9b9")
+    case_rgb = _hex_to_rgb(BLUE)
     for view in VIEWS:
-        h_img, h_z = render_view(head[0], head[1], head_rgb, view, center, half_size)
+        if _head_proj is not None and view in _head_proj:
+            h_img, h_z = _shade_projected_view(_head_proj[view], head[1], head_rgb)
+        else:
+            h_img, h_z = render_view(head[0], head[1], head_rgb, view, center, half_size)
         c_img, c_z = render_view(case[0], case[1], case_rgb, view, center, half_size)
         in_front = (c_z > h_z)[..., None]
         images[view] = np.where(in_front, 0.3 * c_img + 0.7 * h_img, h_img)
@@ -664,7 +842,7 @@ def wall_colors(wall, poke):
     return rgb
 
 
-def figure_wall(head, wall, poke, center, half_size):
+def figure_wall(head, wall, poke, center, half_size, _head_proj=None, _rgb=None):
     """Head model colored by the thickness of the headcase wall around it."""
     from matplotlib.cm import ScalarMappable
     from matplotlib.colors import LinearSegmentedColormap, Normalize
@@ -672,11 +850,17 @@ def figure_wall(head, wall, poke, center, half_size):
 
     cmap = LinearSegmentedColormap.from_list("wall", SEQUENTIAL)
     norm = Normalize(0, MAX_WALL_SHOWN)
-    rgb = wall_colors(wall, poke)
-    images = {
-        view: render_view(head[0], head[1], rgb, view, center, half_size)[0]
-        for view in VIEWS
-    }
+    rgb = wall_colors(wall, poke) if _rgb is None else _rgb
+    if _head_proj is not None:
+        images = {
+            view: _shade_projected_view(_head_proj[view], head[1], rgb)[0]
+            for view in VIEWS
+        }
+    else:
+        images = {
+            view: render_view(head[0], head[1], rgb, view, center, half_size)[0]
+            for view in VIEWS
+        }
     fig = _grid(images)
     cax = fig.add_axes([0.08, 0.075, 0.38, 0.022])
     cbar = fig.colorbar(
@@ -841,10 +1025,10 @@ def figure_parts(parts_tris, rng):
     if not parts_tris:
         return _new_figure((10.5, 1.0))
     images = []
+    rgb = _hex_to_rgb(BLUE)
     for name, tris in parts_tris.items():
         points, normals = sample_surface(tris, 1200000, rng)
         center, extent, up, near = part_view(name, points)
-        rgb = np.tile(_hex_to_rgb(BLUE), (len(points), 1))
         for label, direction in (("carved side", near), ("outside", -near)):
             view = (np.cross(up, direction), up, direction)
             image, _ = render_view(
@@ -939,7 +1123,7 @@ def encode_mesh(verts, faces, colors=None):
     if colors is not None:
         rgb = np.round(255 * np.clip(np.asarray(colors, dtype=float), 0, 1))
         chunks.append(rgb.astype(np.uint8).tobytes())
-    data = gzip.compress(b"".join(chunks), compresslevel=9, mtime=0)
+    data = gzip.compress(b"".join(chunks), compresslevel=6, mtime=0)
     return dict(
         vertices=len(verts),
         faces=len(faces),
@@ -1017,7 +1201,15 @@ def viewer_html(
     ).format(id=element_id, data=data)
 
 
-def scene_viewer_html(head, case_tris, custom_tris, center, head_colors=None):
+def scene_viewer_html(
+    head,
+    case_tris,
+    custom_tris,
+    center,
+    head_colors=None,
+    _case_mesh=None,
+    _custom_mesh=None,
+):
     """Interactive 3D view of the head model inside the headcase.
 
     `head` is the decimated head model (vertices, faces). `head_colors` is None or a
@@ -1042,7 +1234,11 @@ def scene_viewer_html(head, case_tris, custom_tris, center, head_colors=None):
     if head_colors is not None:
         layers[-1]["colors_label"] = "Color by wall thickness"
     if custom_tris is not None:
-        verts, faces = decimate(custom_tris, VIEWER_TRIANGLES["customizations"])
+        verts, faces = (
+            _custom_mesh
+            if _custom_mesh is not None
+            else decimate(custom_tris, VIEWER_TRIANGLES["customizations"])
+        )
         if len(faces):
             extent.append(np.linalg.norm(verts - center, axis=1).max())
             layers.append(
@@ -1053,7 +1249,11 @@ def scene_viewer_html(head, case_tris, custom_tris, center, head_colors=None):
                     mesh=encode_mesh(verts, faces),
                 )
             )
-    verts, faces = decimate(case_tris, VIEWER_TRIANGLES["case"])
+    verts, faces = (
+        _case_mesh
+        if _case_mesh is not None
+        else decimate(case_tris, VIEWER_TRIANGLES["case"])
+    )
     layers.append(
         dict(name="Headcase block", color=BLUE, opacity=0.22, mesh=encode_mesh(verts, faces))
     )
@@ -1074,7 +1274,14 @@ def scene_viewer_html(head, case_tris, custom_tris, center, head_colors=None):
     return viewer_html("viewer-headcase", layers, view=view, legend=legend)
 
 
-def parts_viewer_html(parts_tris, rng, head=None, center=None, case_bounds=None):
+def parts_viewer_html(
+    parts_tris,
+    rng,
+    head=None,
+    center=None,
+    case_bounds=None,
+    _part_meshes=None,
+):
     """Interactive 3D view of the generated parts.
 
     When all the parts can be put back where they were cut from the headcase block
@@ -1089,7 +1296,12 @@ def parts_viewer_html(parts_tris, rng, head=None, center=None, case_bounds=None)
         for name, tris in parts_tris.items()
     }
     if placed and all(p is not None for p in placed.values()):
-        return _assembled_parts_html(parts_tris, placed, head, center), True
+        return (
+            _assembled_parts_html(
+                parts_tris, placed, head, center, _part_meshes=_part_meshes
+            ),
+            True,
+        )
 
     layers = []
     for name, tris in parts_tris.items():
@@ -1097,7 +1309,11 @@ def parts_viewer_html(parts_tris, rng, head=None, center=None, case_bounds=None)
         part_center, extent, up, near = part_view(name, points)
         right = np.cross(up, near)
         presets = {"Carved side": (right, up, near), "Outside": (-right, up, -near)}
-        verts, faces = decimate(tris, VIEWER_TRIANGLES["part"])
+        verts, faces = (
+            _part_meshes[name]
+            if _part_meshes is not None and name in _part_meshes
+            else decimate(tris, VIEWER_TRIANGLES["part"])
+        )
         layers.append(
             dict(
                 name=name,
@@ -1113,11 +1329,15 @@ def parts_viewer_html(parts_tris, rng, head=None, center=None, case_bounds=None)
     return viewer_html("viewer-parts", layers, exclusive=True), False
 
 
-def _assembled_parts_html(parts_tris, placed, head, center):
+def _assembled_parts_html(parts_tris, placed, head, center, _part_meshes=None):
     layers, part_centers, placed_verts = [], [], []
     for name, tris in parts_tris.items():
         rotation, translation = placed[name]
-        verts, faces = decimate(tris, VIEWER_TRIANGLES["part"])
+        verts, faces = (
+            _part_meshes[name]
+            if _part_meshes is not None and name in _part_meshes
+            else decimate(tris, VIEWER_TRIANGLES["part"])
+        )
         verts = verts @ rotation.T + translation
         placed_verts.append(verts)
         part_centers.append((verts.min(0) + verts.max(0)) / 2)
@@ -1776,12 +1996,30 @@ def write_qc_report(
     ) / 2
     center = np.round(center)
     half_size = 150.0
-    # every rendered sample takes the values of the closest analyzed sample
-    nearest = cKDTree(fit_points).query(head[0], workers=-1)[1]
+    fit_tree = cKDTree(
+        fit_points, leafsize=64, balanced_tree=False, compact_nodes=False
+    )
+    head_proj = {
+        view: _project_view(head[0], view, center, half_size) for view in VIEWS
+    }
+    # Only samples that win the depth buffer in at least one view need wall colors
+    win_lists = [proj[1] for proj in head_proj.values() if len(proj[1])]
+    head_wall_rgb = np.zeros((len(head[0]), 3), dtype=float)
+    if win_lists:
+        used_idx = np.unique(np.concatenate(win_lists))
+        near_idx = np.empty(len(used_idx), dtype=np.intp)
+        in_fit = used_idx < n_fit
+        near_idx[in_fit] = used_idx[in_fit]
+        if not np.all(in_fit):
+            near_idx[~in_fit] = fit_tree.query(
+                head[0][used_idx[~in_fit]], workers=-1
+            )[1]
+        head_wall_rgb[used_idx] = wall_colors(wall[near_idx], poke[near_idx])
+
     figures = [
         (
             "Head model inside the headcase",
-            figure_overview(head, case, center, half_size),
+            figure_overview(head, case, center, half_size, _head_proj=head_proj),
             "",
         ),
         (
@@ -1792,7 +2030,15 @@ def write_qc_report(
         ),
         (
             "Wall thickness",
-            figure_wall(head, wall[nearest], poke[nearest], center, half_size),
+            figure_wall(
+                head,
+                None,
+                None,
+                center,
+                half_size,
+                _head_proj=head_proj,
+                _rgb=head_wall_rgb,
+            ),
             "Distance between the surface of the head model and the closest outer "
             "surface of the headcase. Thin walls are expected around the openings "
             "(face, neck, ears), not at the back or at the top of the head.",
@@ -1816,24 +2062,61 @@ def write_qc_report(
     if interactive:
 
         def head_colors(verts):
-            index = cKDTree(fit_points).query(verts, workers=-1)[1]
+            index = fit_tree.query(verts, workers=-1)[1]
             return wall_colors(wall[index], poke[index])
 
         try:
-            head_mesh = decimate(head_tris, VIEWER_TRIANGLES["head"])
+            dec_jobs = [
+                ("head", head_tris, VIEWER_TRIANGLES["head"]),
+                ("case", case_tris, VIEWER_TRIANGLES["case"]),
+            ]
+            if custom_tris is not None:
+                dec_jobs.append(
+                    ("custom", custom_tris, VIEWER_TRIANGLES["customizations"])
+                )
+            for pname, ptris in parts_tris.items():
+                dec_jobs.append((("part", pname), ptris, VIEWER_TRIANGLES["part"]))
+
+            n_dec_workers = min(len(dec_jobs), os.cpu_count() or 1, 4)
+            if n_dec_workers > 1:
+                with ThreadPoolExecutor(max_workers=n_dec_workers) as pool:
+                    dec_out = dict(
+                        pool.map(
+                            lambda item: (item[0], decimate(item[1], item[2])),
+                            dec_jobs,
+                        )
+                    )
+            else:
+                dec_out = {
+                    key: decimate(tris, target) for key, tris, target in dec_jobs
+                }
+
+            head_mesh = dec_out["head"]
             viewers["scene"] = scene_viewer_html(
-                head_mesh, case_tris, custom_tris, center, head_colors
+                head_mesh,
+                case_tris,
+                custom_tris,
+                center,
+                head_colors,
+                _case_mesh=dec_out["case"],
+                _custom_mesh=dec_out.get("custom"),
             )
             if parts_tris:
                 case_verts = case_tris.reshape(-1, 3)
                 case_verts = case_verts[np.all(np.isfinite(case_verts), axis=1)]
                 case_bounds = (case_verts.min(0), case_verts.max(0))
+                part_meshes = {
+                    pname: dec_out[("part", pname)] for pname in parts_tris
+                }
                 viewers["parts"], viewers["assembled"] = parts_viewer_html(
                     parts_tris,
                     rng,
-                    head=decimate(head_tris, VIEWER_TRIANGLES["head_with_parts"]),
+                    head=_decimate_indexed(
+                        *head_mesh, VIEWER_TRIANGLES["head_with_parts"]
+                    ),
                     center=center,
                     case_bounds=case_bounds,
+                    _part_meshes=part_meshes,
                 )
         except Exception as e:
             print("Cannot add the 3D views to the report: {!r}".format(e), file=sys.stderr)

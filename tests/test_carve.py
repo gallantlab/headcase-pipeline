@@ -59,6 +59,18 @@ def test_weld_removes_duplicate_and_back_to_back_faces():
     assert len(faces) == len(tris)
     assert len(carve.boundary_edges(faces)) == 0
 
+    # Signed float32 zeros (-0.0 vs +0.0) weld to the same vertex
+    neg_zero = tris.astype(np.float32).copy()
+    neg_zero[neg_zero == 0.0] = -0.0
+    pos_zero = tris.astype(np.float32).copy()
+    pos_zero[pos_zero == 0.0] = +0.0
+    v_nz, _ = carve.weld(neg_zero)
+    v_pz, _ = carve.weld(pos_zero)
+    assert len(v_nz) == len(v_pz)
+    np.testing.assert_array_equal(
+        np.unique(v_nz, axis=0), np.unique(tris.astype(np.float32).reshape(-1, 3), axis=0)
+    )
+
 
 @pytest.mark.parametrize("casetype", ["s32", "s64", "n32", "meg_ctf275"])
 def test_shipped_headcoils_are_valid_manifolds(casetype):
@@ -248,8 +260,6 @@ def test_smaller_head_removes_stray_front_fragments(tmp_path, casetype):
     # while keeping large structural pieces (>= 5%).
     main_box = manifold3d.Manifold.cube([60, 60, 60], True).translate((0, -20, 100))
     tiny_sliver = manifold3d.Manifold.cube([8, 8, 8], True).translate((50, -20, 100))
-    parts = carve.split_headcase(
-        manifold3d.Manifold.compose([main_box, tiny_sliver]), nparts=4
-    )
+    parts = carve.split_headcase(main_box + tiny_sliver, nparts=4)
     fb_v, fb_f = parts["front_bottom"]
     assert len(carve.split_welded_bodies(fb_v, fb_f)) == 1

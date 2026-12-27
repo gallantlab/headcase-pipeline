@@ -176,3 +176,91 @@ def test_fit_xfm_autograd_matrix(tmp_path):
         rot_trans(sq_feats[:, :3], opt_params[:3], opt_params[3:]), means, stds
     )
     np.testing.assert_allclose(pts_legacy, from_params, atol=1e-3)
+
+
+def test_analytic_objective_and_gradient_match_autograd(gmm, model_points):
+    """Analytical 22-monomial objective and gradient match Autograd reference."""
+    from autocase3d.fmin_autograd import (
+        _autograd_prob,
+        _autograd_prob_grad,
+        _build_phi22,
+        _CachedObjective,
+        _get_prepared_gmm,
+    )
+
+    rng = np.random.RandomState(42)
+    outliers = model_points[:300] + [14.0, -18.0, 9.0, 0.4, -0.3, 0.2]
+    feats = np.vstack([model_points, outliers])
+    pgmm = _get_prepared_gmm(gmm)
+    phi, x_norm2 = _build_phi22(feats[:, :3], feats[:, 3:])
+    c_const = pgmm.curvature_const(feats[:, 3:])
+
+    for outlier_rejection in (True, False):
+        cached = _CachedObjective(
+            phi, x_norm2, c_const, pgmm, outlier_rejection=outlier_rejection
+        )
+        for _ in range(5):
+            params = rng.uniform(-1.5, 1.5, size=6)
+            v_ref = float(_autograd_prob(params, feats, gmm, outlier_rejection))
+            g_ref = np.asarray(
+                _autograd_prob_grad(params, feats, gmm, outlier_rejection), dtype=float
+            )
+            np.testing.assert_allclose(
+                prob(params, feats, gmm, outlier_rejection), v_ref, rtol=1e-11, atol=1e-11
+            )
+            np.testing.assert_allclose(
+                prob_grad(params, feats, gmm, outlier_rejection),
+                g_ref,
+                rtol=1e-10,
+                atol=1e-10,
+            )
+            # Verify jac-before-fun and fun-before-jac memoization paths
+            np.testing.assert_allclose(cached.jac(params), g_ref, rtol=1e-10, atol=1e-10)
+            np.testing.assert_allclose(cached.fun(params), v_ref, rtol=1e-11, atol=1e-11)
+
+
+def test_load_ply_and_get_features_match_pycortex(tmp_path):
+    """Fast binary PLY reader and 2-level Schwarz AMG smoothing match plyfile/pycortex."""
+    plyfile = pytest.importorskip("plyfile")
+    from cortex.polyutils import Surface
+
+    from autocase3d.util import _load_ply_fallback, get_features, load_ply
+
+    # Subdivision 5 icosphere has 10,242 vertices (> 10,000), exercising the AMG PCG path
+    tris = icosphere(5) * [76.0, 110.0, 94.0] + [5.0, -10.0, 3.0]
+    pts, inv = np.unique(tris.reshape(-1, 3).round(6), axis=0, return_inverse=True)
+    polys = inv.reshape(-1, 3).astype(np.int32)
+    assert len(pts) > 10000
+
+    vertex = np.empty(
+        len(pts), dtype=[("x", "<f4"), ("y", "<f4"), ("z", "<f4"), ("nx", "<f4")]
+    )
+    vertex["x"], vertex["y"], vertex["z"] = pts[:, 0], pts[:, 1], pts[:, 2]
+    vertex["nx"] = 1.0
+    face = np.empty(len(polys), dtype=[("vertex_indices", "i4", (3,))])
+    face["vertex_indices"] = polys
+
+    for name, text in (("bin_le.ply", False), ("ascii.ply", True)):
+        p = str(tmp_path / name)
+        plyfile.PlyData(
+            [
+                plyfile.PlyElement.describe(vertex, "vertex"),
+                plyfile.PlyElement.describe(face, "face"),
+            ],
+            text=text,
+        ).write(p)
+        pts_fast, polys_fast = load_ply(p)
+        pts_ref, polys_ref = _load_ply_fallback(p)
+        np.testing.assert_array_equal(pts_fast, pts_ref)
+        np.testing.assert_array_equal(polys_fast, polys_ref)
+
+    feats, out_polys = get_features(pts, polys, smooths=[5, 20, 200])
+    np.testing.assert_array_equal(out_polys, polys)
+    surf = Surface(pts, polys)
+    curv = surf.mean_curvature()
+    ref_sm = np.column_stack(
+        [surf.smooth(curv, factor=sm, iterations=3) for sm in (5, 20, 200)]
+    )
+    np.testing.assert_allclose(feats[:, :3], pts)
+    np.testing.assert_allclose(feats[:, 3:], ref_sm, rtol=1e-4, atol=1e-4)
+

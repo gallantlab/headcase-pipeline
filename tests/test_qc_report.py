@@ -63,6 +63,25 @@ def test_render_view_fills_pinholes_without_bleeding_edges():
     assert not np.isfinite(zbuf[30, 19])
     assert not np.isfinite(zbuf[19, 30])
 
+    # Pre-projected shading matches render_view for both per-sample and uniform 1D RGB
+    proj = qc_report._project_view(pts, "Front", np.zeros(3), 30.0, pixels=60)
+    img_p, zbuf_p = qc_report._shade_projected_view(proj, normals, rgb, pixels=60)
+    np.testing.assert_allclose(img_p, img, atol=1e-12)
+    np.testing.assert_array_equal(zbuf_p, zbuf)
+    uniform = np.array([0.3, 0.6, 0.8])
+    img_u1, z_u1 = qc_report._shade_projected_view(proj, normals, uniform, pixels=60)
+    img_u2, z_u2 = qc_report.render_view(
+        pts, normals, np.tile(uniform, (len(pts), 1)), "Front", np.zeros(3), 30.0, pixels=60
+    )
+    np.testing.assert_allclose(img_u1, img_u2, atol=1e-12)
+    np.testing.assert_array_equal(z_u1, z_u2)
+
+    # 1D packed rounded-vertex deduplication matches np.unique(..., axis=0)
+    u_fast, inv_fast = qc_report._unique_rounded_vertices(pts, decimals=4)
+    u_ref, inv_ref = np.unique(pts.round(4), axis=0, return_inverse=True)
+    np.testing.assert_allclose(u_fast[inv_fast], u_ref[inv_ref], atol=1e-12)
+    assert len(u_fast) == len(u_ref)
+
 
 def _boundary_edges(faces):
     edges = np.sort(np.concatenate([faces[:, [0, 1]], faces[:, [1, 2]], faces[:, [2, 0]]]), 1)

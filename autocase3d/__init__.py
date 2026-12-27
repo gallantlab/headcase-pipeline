@@ -47,23 +47,16 @@ def fit_model(feature_dir="autocase/features", n_ppl=50, n_pts=1000,
 
     return gmm, mean_means, use_stds
 
-def squash_features(f, means, stds, which_tanh=(3,4,5)):
-    new_f = f.copy()
-    for fi in range(f.shape[1]):
-        new_f[:,fi] = (f[:,fi] - means[fi]) / stds[fi]
-    
-    for fi in which_tanh:
-        #new_f[:,fi] = np.tanh((f[:,fi] - means[fi]) / stds[fi])
-        new_f[:,fi] = np.tanh(new_f[:,fi])
-    
+def squash_features(f, means, stds, which_tanh=(3, 4, 5)):
+    new_f = (f - np.asarray(means)) / np.asarray(stds)
+    if which_tanh:
+        cols = list(which_tanh)
+        new_f[:, cols] = np.tanh(new_f[:, cols])
     return new_f
 
+
 def unsquash_xyz(f, means, stds):
-    new_f = f.copy()
-    for fi in range(3):
-        new_f[:,fi] = f[:,fi] * stds[fi] + means[fi]
-    
-    return new_f
+    return f * np.asarray(stds)[:3] + np.asarray(means)[:3]
 
 def rot3(ph, th, ps):
     return np.array([[cos(th)*cos(ps), -cos(ph)*sin(ps) + sin(ph)*sin(th)*cos(ps), sin(ph)*sin(ps) + cos(ph)*sin(th)*cos(ps)],
