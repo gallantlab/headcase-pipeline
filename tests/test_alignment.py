@@ -218,6 +218,27 @@ def test_analytic_objective_and_gradient_match_autograd(gmm, model_points):
             np.testing.assert_allclose(cached.jac(params), g_ref, rtol=1e-10, atol=1e-10)
             np.testing.assert_allclose(cached.fun(params), v_ref, rtol=1e-11, atol=1e-11)
 
+    # Mutating only interior GMM entries (keeping shape and endpoints unchanged) must not
+    # collide in _GMM_CACHE
+    import copy
+
+    gmm_edited = copy.deepcopy(gmm)
+    gmm_edited.means_[5] += 0.35
+    gmm_edited.weights_[1:-1] = gmm_edited.weights_[1:-1][::-1]
+    _ = prob(np.zeros(6), model_points, gmm)
+    np.testing.assert_allclose(
+        prob(np.zeros(6), model_points, gmm_edited),
+        float(_autograd_prob(np.zeros(6), model_points, gmm_edited, True)),
+        rtol=1e-12,
+        atol=1e-12,
+    )
+    np.testing.assert_allclose(
+        prob_grad(np.zeros(6), model_points, gmm_edited),
+        np.asarray(_autograd_prob_grad(np.zeros(6), model_points, gmm_edited, True)),
+        rtol=1e-11,
+        atol=1e-11,
+    )
+
 
 def test_load_ply_and_get_features_match_pycortex(tmp_path):
     """Fast binary PLY reader and 2-level Schwarz AMG smoothing match plyfile/pycortex."""

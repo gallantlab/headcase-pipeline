@@ -549,14 +549,14 @@ def _decimate_indexed(verts, faces, max_triangles):
             acc_pos.append(spos_w)
             n_acc += kw
 
+        if new_blocked:
+            blocked_keys = np.unique(np.concatenate([blocked_keys] + new_blocked))
+
         if n_acc == 0:
-            if len(blocked_keys) > 0:
-                blocked_keys = np.empty(0, dtype=np.int64)
+            if new_blocked and n_faces > 12000:
                 continue
             break
 
-        if new_blocked:
-            blocked_keys = np.unique(np.concatenate([blocked_keys] + new_blocked))
         if len(blocked_keys) > 0:
             bu_k = blocked_keys // n_verts
             bv_k = blocked_keys - bu_k * n_verts
@@ -565,6 +565,253 @@ def _decimate_indexed(verts, faces, max_triangles):
         su = np.concatenate(acc_u)
         sv = np.concatenate(acc_v)
         verts[su] = np.vstack(acc_pos)
+        quadrics[su] += quadrics[sv]
+        remap = np.arange(n_verts, dtype=np.int64)
+        remap[sv] = su
+        faces = remap[faces]
+        keep = (
+            (faces[:, 0] != faces[:, 1])
+            & (faces[:, 1] != faces[:, 2])
+            & (faces[:, 0] != faces[:, 2])
+        )
+        faces = faces[keep]
+        if len(faces) > max_triangles and len(faces) <= 12000 and n_acc < 32:
+            break
+
+    if len(faces) > max_triangles:
+        verts, faces = _greedy_decimate_remainder(
+            verts, faces, quadrics, max_triangles
+        )
+        return verts, faces
+
+    used_mask = np.zeros(n_verts, dtype=bool)
+    used_mask[faces.ravel()] = True
+    remap_f = np.cumsum(used_mask, dtype=np.int64) - 1
+    return verts[used_mask], remap_f[faces]
+
+
+def _greedy_decimate_remainder(verts, faces, quadrics, max_triangles):
+    """Greedy QEM edge-collapse finisher when vectorized batching stalls above target."""
+    n_verts = len(verts)
+    for _ in range(100):
+        n_faces = len(faces)
+        if n_faces <= max_triangles:
+            break
+
+        if n_verts > max(n_faces, 500):
+            used_mask = np.zeros(n_verts, dtype=bool)
+            used_mask[faces.ravel()] = True
+            n_used = int(used_mask.sum())
+            if n_used < 0.85 * n_verts:
+                remap_c = np.cumsum(used_mask, dtype=np.int64) - 1
+                verts = verts[used_mask]
+                quadrics = quadrics[used_mask]
+                faces = remap_c[faces]
+                n_verts = n_used
+
+        e0 = np.concatenate([faces[:, 0], faces[:, 1], faces[:, 2]])
+        e1 = np.concatenate([faces[:, 1], faces[:, 2], faces[:, 0]])
+        lo = np.minimum(e0, e1)
+        hi = np.maximum(e0, e1)
+        keys, e_counts = np.unique(lo * n_verts + hi, return_counts=True)
+        u = keys // n_verts
+        v = keys - u * n_verts
+
+        q_sum = quadrics[u] + quadrics[v]
+        a00, a01, a02, b0 = q_sum[:, 0], q_sum[:, 1], q_sum[:, 2], q_sum[:, 3]
+        a11, a12, b1 = q_sum[:, 4], q_sum[:, 5], q_sum[:, 6]
+        a22, b2, c = q_sum[:, 7], q_sum[:, 8], q_sum[:, 9]
+
+        c00 = a11 * a22 - a12 * a12
+        c01 = a02 * a12 - a01 * a22
+        c02 = a01 * a12 - a02 * a11
+        c11 = a00 * a22 - a02 * a02
+        c12 = a01 * a02 - a00 * a12
+        c22 = a00 * a11 - a01 * a01
+        det = a00 * c00 + a01 * c01 + a02 * c02
+
+        trace = a00 + a11 + a22
+        good_det = np.abs(det) > 1e-6 * np.maximum(trace**3, 1e-30)
+        safe_det = np.where(good_det, det, 1.0)
+        x_opt = np.column_stack(
+            [
+                -(c00 * b0 + c01 * b1 + c02 * b2) / safe_det,
+                -(c01 * b0 + c11 * b1 + c12 * b2) / safe_det,
+                -(c02 * b0 + c12 * b1 + c22 * b2) / safe_det,
+            ]
+        )
+
+        vu, vv = verts[u], verts[v]
+        vm = 0.5 * (vu + vv)
+        edge_len_sq = np.einsum("ij,ij->i", vv - vu, vv - vu)
+        d_opt = x_opt - vm
+        too_far = np.einsum("ij,ij->i", d_opt, d_opt) > np.maximum(edge_len_sq, 1e-12)
+        use_opt = good_det & ~too_far
+
+        def _eval_q(p):
+            px, py, pz = p[:, 0], p[:, 1], p[:, 2]
+            return (
+                a00 * px * px
+                + a11 * py * py
+                + a22 * pz * pz
+                + 2.0 * (a01 * px * py + a02 * px * pz + a12 * py * pz)
+                + 2.0 * (b0 * px + b1 * py + b2 * pz)
+                + c
+            )
+
+        best_cost = _eval_q(vm)
+        best_pos = vm.copy()
+        for cand_p in (vu, vv):
+            err_p = _eval_q(cand_p)
+            better = err_p < best_cost
+            if np.any(better):
+                best_cost = np.where(better, err_p, best_cost)
+                best_pos[better] = cand_p[better]
+        if np.any(use_opt):
+            err_opt = _eval_q(x_opt)
+            better = use_opt & (err_opt <= best_cost)
+            if np.any(better):
+                best_cost = np.where(better, err_opt, best_cost)
+                best_pos[better] = x_opt[better]
+
+        best_cost = np.maximum(best_cost, 0.0)
+        score = np.where(e_counts > 2, np.inf, best_cost + 1e-8 * edge_len_sq)
+
+        target_collapses = max(1, (n_faces - max_triangles + 1) // 2)
+
+        f_verts = faces.reshape(-1)
+        f_ids = np.repeat(np.arange(n_faces, dtype=np.int64), 3)
+        v_order = np.argsort(f_verts, kind="mergesort")
+        v_sorted = f_verts[v_order]
+        f_sorted = f_ids[v_order].tolist()
+        counts_v = np.bincount(v_sorted, minlength=n_verts)
+        v_ends = np.cumsum(counts_v).tolist()
+        v_starts = [0] + v_ends[:-1]
+
+        fc = verts[faces]
+        fn_raw = np.cross(fc[:, 1] - fc[:, 0], fc[:, 2] - fc[:, 0])
+        fn_len = np.linalg.norm(fn_raw, axis=1)
+        fn_unit = np.divide(
+            fn_raw,
+            fn_len[:, None],
+            out=np.zeros_like(fn_raw),
+            where=fn_len[:, None] > 1e-12,
+        )
+
+        bnd_edge_mask = e_counts != 2
+        is_bnd_vert = np.zeros(n_verts, dtype=bool)
+        if np.any(bnd_edge_mask):
+            is_bnd_vert[u[bnd_edge_mask]] = True
+            is_bnd_vert[v[bnd_edge_mask]] = True
+
+        faces_list = faces.tolist()
+        verts_list = verts.tolist()
+        fn_list = fn_unit.tolist()
+        fn_ok = (fn_len > 1e-12).tolist()
+        bnd_v_list = is_bnd_vert.tolist()
+
+        # Sweep top candidates first; if none can collapse, sweep all remaining edges
+        selected_u, selected_v, selected_pos = [], [], []
+        first_try = min(len(score), max(target_collapses * 6, 4000))
+        try_limits = (
+            [first_try, len(score)] if first_try < len(score) else [len(score)]
+        )
+        start_rank = 0
+        cand_full = None
+        locked = [False] * n_verts
+
+        for limit in try_limits:
+            if limit < len(score):
+                sub = np.argpartition(score, limit - 1)[:limit]
+                cand_slice = sub[np.argsort(score[sub])]
+            else:
+                if cand_full is None:
+                    cand_full = np.argsort(score)
+                cand_slice = cand_full[start_rank:]
+            start_rank = limit
+
+            for a, b, (px, py, pz), ec in zip(
+                u[cand_slice].tolist(),
+                v[cand_slice].tolist(),
+                best_pos[cand_slice].tolist(),
+                e_counts[cand_slice].tolist(),
+            ):
+                if len(selected_u) >= target_collapses or ec > 2:
+                    break
+                if locked[a] or locked[b]:
+                    continue
+                if ec == 2 and bnd_v_list[a] and bnd_v_list[b]:
+                    continue
+
+                fa = f_sorted[v_starts[a] : v_ends[a]]
+                fb = f_sorted[v_starts[b] : v_ends[b]]
+
+                na = set()
+                for fi in fa:
+                    t0, t1, t2 = faces_list[fi]
+                    na.add(t0)
+                    na.add(t1)
+                    na.add(t2)
+                na.discard(a)
+                na.discard(b)
+                nb = set()
+                for fi in fb:
+                    t0, t1, t2 = faces_list[fi]
+                    nb.add(t0)
+                    nb.add(t1)
+                    nb.add(t2)
+                nb.discard(a)
+                nb.discard(b)
+                if len(na & nb) != ec:
+                    continue
+
+                bad = False
+                for src, flist, other in ((a, fa, b), (b, fb, a)):
+                    for fi in flist:
+                        t0, t1, t2 = faces_list[fi]
+                        if t0 == other or t1 == other or t2 == other or not fn_ok[fi]:
+                            continue
+                        p0 = (px, py, pz) if t0 == src else verts_list[t0]
+                        p1 = (px, py, pz) if t1 == src else verts_list[t1]
+                        p2 = (px, py, pz) if t2 == src else verts_list[t2]
+                        ux, uy, uz = p1[0] - p0[0], p1[1] - p0[1], p1[2] - p0[2]
+                        vx_, vy_, vz_ = p2[0] - p0[0], p2[1] - p0[1], p2[2] - p0[2]
+                        nx = uy * vz_ - uz * vy_
+                        ny = uz * vx_ - ux * vz_
+                        nz = ux * vy_ - uy * vx_
+                        n2 = nx * nx + ny * ny + nz * nz
+                        if n2 <= 1e-24:
+                            bad = True
+                            break
+                        ox, oy, oz = fn_list[fi]
+                        dot = nx * ox + ny * oy + nz * oz
+                        if dot <= 0.0 or dot * dot <= 0.04 * n2:
+                            bad = True
+                            break
+                    if bad:
+                        break
+                if bad:
+                    continue
+
+                locked[a] = True
+                locked[b] = True
+                for wv in na:
+                    locked[wv] = True
+                for wv in nb:
+                    locked[wv] = True
+                selected_u.append(a)
+                selected_v.append(b)
+                selected_pos.append((px, py, pz))
+
+            if selected_u:
+                break
+
+        if not selected_u:
+            break
+
+        su = np.array(selected_u, dtype=np.int64)
+        sv = np.array(selected_v, dtype=np.int64)
+        verts[su] = np.array(selected_pos, dtype=np.float64)
         quadrics[su] += quadrics[sv]
         remap = np.arange(n_verts, dtype=np.int64)
         remap[sv] = su

@@ -1,3 +1,4 @@
+import hashlib
 import os
 import sys
 from concurrent.futures import ThreadPoolExecutor
@@ -132,14 +133,14 @@ _GMM_CACHE = {}
 
 
 def _get_prepared_gmm(gmm):
-    key = (
-        gmm.means_.shape,
-        float(gmm.means_.flat[0]),
-        float(gmm.means_.flat[-1]),
-        float(gmm.precisions_cholesky_.flat[0]),
-        float(gmm.precisions_cholesky_.flat[-1]),
-        float(gmm.weights_.flat[0]),
-    )
+    means = onp.ascontiguousarray(gmm.means_, dtype=onp.float64)
+    chol = onp.ascontiguousarray(gmm.precisions_cholesky_, dtype=onp.float64)
+    weights = onp.ascontiguousarray(gmm.weights_, dtype=onp.float64)
+    digest = hashlib.blake2b(digest_size=16)
+    digest.update(memoryview(means).cast("B"))
+    digest.update(memoryview(chol).cast("B"))
+    digest.update(memoryview(weights).cast("B"))
+    key = (means.shape, chol.shape, weights.shape, digest.digest())
     cached = _GMM_CACHE.get(key)
     if cached is None:
         if len(_GMM_CACHE) > 8:

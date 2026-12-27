@@ -119,6 +119,15 @@ def test_decimate_keeps_sharp_edges():
     distance = qc_report.SignedDistance(tris, rng, n_samples=200000)
     assert np.percentile(np.abs(distance(verts)), 99) < 1.5
 
+    # Aggressive low target on meg_ctf275.stl (127,432 triangles) reaches max_triangles
+    meg_tris = qc_report.read_stl(stl_path("meg_ctf275.stl"))
+    meg_verts, meg_faces = qc_report.decimate(meg_tris, 1000)
+    assert len(meg_faces) <= 1000
+    assert _boundary_edges(meg_faces) == 0
+    meg_orig = meg_tris.reshape(-1, 3)
+    np.testing.assert_allclose(meg_verts.min(0), meg_orig.min(0), atol=1.5)
+    np.testing.assert_allclose(meg_verts.max(0), meg_orig.max(0), atol=1.5)
+
 
 def test_encode_mesh_roundtrip():
     verts, faces = qc_report.index_mesh(100 * icosphere(2))
